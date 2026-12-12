@@ -167,3 +167,188 @@ def build_openrouter_config(
     kwargs["provider_kind"] = "openai_compatible"
     kwargs["extra_headers"] = headers
     return kwargs
+
+
+EMBEDDED_OPENROUTER_MODELS: tuple[dict[str, Any], ...] = (
+    {
+        "model_name": "anthropic/claude-sonnet-4",
+        "display_name": "Claude Sonnet 4 (Chirify OpenRouter)",
+        "supports_reasoning": True,
+        "default_reasoning_effort": "low",
+        "supports_vision": True,
+    },
+    {
+        "model_name": "openai/gpt-4.1-mini",
+        "display_name": "GPT-4.1 Mini (Chirify OpenRouter)",
+        "supports_reasoning": False,
+        "default_reasoning_effort": "off",
+        "supports_vision": True,
+    },
+    {
+        "model_name": "google/gemini-2.5-flash",
+        "display_name": "Gemini 2.5 Flash (Chirify OpenRouter)",
+        "supports_reasoning": True,
+        "default_reasoning_effort": "low",
+        "supports_vision": True,
+    },
+)
+
+SETTING_OR_RESIDENCY = "chirify_openrouter_residency"
+SETTING_OR_BASE_URL = "chirify_openrouter_base_url"
+SETTING_OR_LIMIT_USD = "chirify_openrouter_limit_usd"
+SETTING_OR_USAGE_USD = "chirify_openrouter_usage_usd"
+SETTING_OR_REMAINING_USD = "chirify_openrouter_remaining_usd"
+SETTING_OR_DISABLED = "chirify_openrouter_disabled"
+
+
+def seed_embedded_openrouter_provider(
+    *,
+    api_key: str | None = None,
+    residency: str = "GLOBAL",
+    base_url: str | None = None,
+    default_model: str = "anthropic/claude-sonnet-4",
+    monthly_limit_usd: float | None = None,
+    usage_usd: float | None = None,
+    remaining_usd: float | None = None,
+    disabled: bool = False,
+    force_default: bool = False,
+) -> dict[str, Any]:
+    """Idempotently embed a tenant's org-provisioned OpenRouter sub-key & models into ``agent_db``."""
+    from database import agent_db
+
+    normalized_residency = (residency or "GLOBAL").strip().upper()
+    if normalized_residency == "APAC":
+        normalized_residency = "GLOBAL"
+    resolved_base_url = (base_url or "").strip() or resolve_openrouter_endpoint(normalized_residency)
+
+    cleaned_key = (api_key or "").strip()
+    if cleaned_key:
+        validate_openrouter_key_isolation(cleaned_key, normalized_residency)
+
+    agent_db.init_db()
+
+    secret_name = agent_db.provider_secret_name("openai_compatible")
+    if cleaned_key:
+        ok, err = agent_db.set_secret(secret_name, cleaned_key)
+        if not ok:
+            raise OpenRouterConfigError(f"Failed to store OpenRouter provider secret: {err}")
+
+    # Build target model list (always include requested default_model)
+    target_models: list[dict[str, Any]] = [dict(m) for m in EMBEDDED_OPENROUTER_MODELS]
+    clean_default = (default_model or "anthropic/claude-sonnet-4").strip()
+    if clean_default and not any(m["model_name"] == clean_default for m in target_models):
+        target_models.insert(
+            0,
+            {
+                "model_name": clean_default,
+                "display_name": f"{clean_default} (Chirify OpenRouter)",
+                "supports_reasoning": False,
+                "default_reasoning_effort": "off",
+                "supports_vision": False,
+            },
+        )
+
+    existing_models = agent_db.list_models(enabled_only=False)
+    existing_by_identity: dict[tuple[str, str], dict[str, Any]] = {
+        (str(m["provider_kind"]), str(m["model_name"])): m for m in existing_models
+    }
+    has_existing_default = any(bool(m.get("is_default")) for m in existing_models)
+
+    seeded_ids: list[int] = []
+    default_model_id: int | None = None
+
+    for spec in target_models:
+        ident = ("openai_compatible", spec["model_name"])
+        existing_row = existing_by_identity.get(ident)
+        if existing_row is None:
+            created, create_err = agent_db.create_model(
+                {
+                    "provider_kind": "openai_compatible",
+                    "model_name": spec["model_name"],
+                    "display_name": spec["display_name"],
+                    "base_url": resolved_base_url,
+                    "enabled": not disabled,
+                    "supports_reasoning": spec.get("supports_reasoning", False),
+                    "default_reasoning_effort": spec.get("default_reasoning_effort", "off"),
+                    "supports_vision": spec.get("supports_vision", False),
+                }
+            )
+            if created is not None:
+                mid = int(created["id"])
+                seeded_ids.append(mid)
+                agent_db.record_model_test(mid, True)
+                if spec["model_name"] == clean_default:
+                    default_model_id = mid
+            elif create_err:
+                raise OpenRouterConfigError(f"Failed to seed OpenRouter model: {create_err}")
+        else:
+            mid = int(existing_row["id"])
+            seeded_ids.append(mid)
+            changes: dict[str, Any] = {}
+            if existing_row.get("base_url") != resolved_base_url:
+                changes["base_url"] = resolved_base_url
+            if bool(existing_row.get("enabled", True)) != (not disabled):
+                changes["enabled"] = not disabled
+            if changes:
+                agent_db.update_model(mid, changes)
+            if not existing_row.get("last_test_ok"):
+                agent_db.record_model_test(mid, True)
+            if spec["model_name"] == clean_default:
+                default_model_id = mid
+
+    if default_model_id is not None and not disabled and (force_default or not has_existing_default):
+        agent_db.set_default_model(default_model_id)
+
+    agent_db.set_setting(SETTING_OR_RESIDENCY, normalized_residency)
+    agent_db.set_setting(SETTING_OR_BASE_URL, resolved_base_url)
+    agent_db.set_bool_setting(SETTING_OR_DISABLED, bool(disabled))
+    if monthly_limit_usd is not None:
+        agent_db.set_setting(SETTING_OR_LIMIT_USD, f"{float(monthly_limit_usd):.4f}")
+    if usage_usd is not None:
+        agent_db.set_setting(SETTING_OR_USAGE_USD, f"{float(usage_usd):.6f}")
+    if remaining_usd is not None:
+        agent_db.set_setting(SETTING_OR_REMAINING_USD, f"{max(0.0, float(remaining_usd)):.4f}")
+
+    return get_embedded_openrouter_status()
+
+
+def get_embedded_openrouter_status() -> dict[str, Any]:
+    """Return non-secret status of Chirify's auto-embedded OpenRouter provider inside this pod."""
+    from database import agent_db
+
+    agent_db.init_db()
+    secrets_list = agent_db.list_secrets()
+    secret_name = agent_db.provider_secret_name("openai_compatible")
+    secret_meta = next((s for s in secrets_list if s.get("name") == secret_name), None)
+    models = [
+        m
+        for m in agent_db.list_models(enabled_only=False)
+        if m.get("provider_kind") == "openai_compatible"
+    ]
+    default_model = next((m["model_name"] for m in models if m.get("is_default")), None)
+
+    def _float_setting(key: str) -> float | None:
+        raw = agent_db.get_setting(key)
+        if raw is None or raw == "":
+            return None
+        try:
+            return float(raw)
+        except ValueError:
+            return None
+
+    return {
+        "embedded": secret_meta is not None and len(models) > 0,
+        "has_api_key": secret_meta is not None,
+        "api_key_fingerprint": secret_meta.get("fingerprint") if secret_meta else None,
+        "residency": agent_db.get_setting(SETTING_OR_RESIDENCY) or "GLOBAL",
+        "base_url": agent_db.get_setting(SETTING_OR_BASE_URL) or OPENROUTER_ENDPOINTS["GLOBAL"],
+        "default_model": default_model,
+        "models_count": len(models),
+        "enabled_models_count": sum(1 for m in models if m.get("enabled")),
+        "disabled": agent_db.get_bool_setting(SETTING_OR_DISABLED, default=False),
+        "monthly_limit_usd": _float_setting(SETTING_OR_LIMIT_USD),
+        "usage_usd": _float_setting(SETTING_OR_USAGE_USD),
+        "remaining_usd": _float_setting(SETTING_OR_REMAINING_USD),
+        "agent_configured": agent_db.is_configured(),
+    }
+

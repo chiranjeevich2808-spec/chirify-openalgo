@@ -277,6 +277,35 @@ def bootstrap_managed_tenant(env: Mapping[str, str] | None = None) -> dict[str, 
             auth_engine=auth_db.engine,
         )
 
+    # Auto-embed tenant's org-provisioned OpenRouter sub-key into OpenAlgo /agent on pod boot
+    openrouter_embedded = False
+    openrouter_key_env = _clean_env_val(source.get("OPENROUTER_API_KEY"))
+    openrouter_auto_flag = _clean_env_val(source.get("OPENROUTER_AUTO_EMBED")).lower()
+    if openrouter_key_env and openrouter_auto_flag not in {"false", "0", "no", "off"}:
+        try:
+            from services.chirify_openrouter import seed_embedded_openrouter_provider
+
+            or_residency = _clean_env_val(source.get("OPENROUTER_RESIDENCY")) or "GLOBAL"
+            or_base_url = _clean_env_val(source.get("OPENROUTER_BASE_URL")) or None
+            or_default_model = (
+                _clean_env_val(source.get("OPENROUTER_DEFAULT_MODEL")) or "anthropic/claude-sonnet-4"
+            )
+            raw_limit = _clean_env_val(source.get("OPENROUTER_MONTHLY_LIMIT_USD"))
+            parsed_limit = float(raw_limit) if raw_limit else None
+            seed_embedded_openrouter_provider(
+                api_key=openrouter_key_env,
+                residency=or_residency,
+                base_url=or_base_url,
+                default_model=or_default_model,
+                monthly_limit_usd=parsed_limit,
+                usage_usd=0.0 if parsed_limit is not None else None,
+                remaining_usd=parsed_limit,
+            )
+            openrouter_embedded = True
+        except Exception as exc:
+            logger.warning(f"[ChirifyBootstrap] OpenRouter auto-embed skipped: {exc}")
+    del openrouter_key_env
+
     worm_seq_no: int | None = None
     if not already_existed:
         worm_seq_no = _emit_bootstrap_worm_event(
@@ -285,18 +314,19 @@ def bootstrap_managed_tenant(env: Mapping[str, str] | None = None) -> dict[str, 
                 "username": user.username,
                 "email": user.email,
                 "analyze_mode": current_analyze_mode,
+                "openrouter_embedded": openrouter_embedded,
                 "already_existed": False,
             },
             env=env,
         )
         logger.info(
             f"[ChirifyBootstrap] Provisioned tenant={tenant_id} admin={user.username} "
-            f"(analyze_mode={current_analyze_mode})"
+            f"(analyze_mode={current_analyze_mode}, openrouter_embedded={openrouter_embedded})"
         )
     else:
         logger.info(
             f"[ChirifyBootstrap] Tenant={tenant_id} admin={user.username} already provisioned "
-            f"(analyze_mode={current_analyze_mode})"
+            f"(analyze_mode={current_analyze_mode}, openrouter_embedded={openrouter_embedded})"
         )
 
     return {
@@ -307,6 +337,7 @@ def bootstrap_managed_tenant(env: Mapping[str, str] | None = None) -> dict[str, 
         "username": user.username,
         "email": user.email,
         "analyze_mode": current_analyze_mode,
+        "openrouter_embedded": openrouter_embedded,
         "worm_seq_no": worm_seq_no,
     }
 

@@ -2861,4 +2861,134 @@ def internal_mcp_invoke():
     )
 
 
+# =============================================================================
+# Auto-Embedded OpenRouter Sub-Key & Credit Sync Endpoints
+# =============================================================================
+
+_OPENROUTER_SYNC_LOCK = real_threading.Lock()
+
+
+@internal_ops_bp.route("/openrouter/status", methods=["GET"])
+def openrouter_embedded_status():
+    """Return non-secret status of Chirify's auto-embedded OpenRouter provider inside this pod."""
+    from services.chirify_openrouter import get_embedded_openrouter_status
+
+    try:
+        status_payload = get_embedded_openrouter_status()
+    except Exception as exc:
+        logger.exception("[InternalOps] Failed reading embedded OpenRouter status")
+        return (
+            jsonify(
+                {
+                    "status": "error",
+                    "code": "openrouter_status_failed",
+                    "message": str(exc),
+                }
+            ),
+            500,
+        )
+    return jsonify({"status": "ok", "openrouter": status_payload}), 200
+
+
+@internal_ops_bp.route("/openrouter/sync", methods=["POST"])
+def openrouter_embedded_sync():
+    """Hot-push org-provisioned OpenRouter sub-key and credit limits into this tenant pod."""
+    from services.chirify_openrouter import (
+        OpenRouterConfigError,
+        seed_embedded_openrouter_provider,
+    )
+
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return (
+            jsonify(
+                {
+                    "status": "error",
+                    "code": "invalid_payload",
+                    "message": "Request body must be a JSON object.",
+                }
+            ),
+            400,
+        )
+
+    api_key = str(body.get("api_key") or "").strip() or None
+    residency = str(body.get("residency") or "GLOBAL").strip().upper()
+    base_url = str(body.get("base_url") or "").strip() or None
+    default_model = str(body.get("default_model") or "anthropic/claude-sonnet-4").strip()
+    disabled = bool(body.get("disabled", False))
+    force_default = bool(body.get("force_default", False))
+
+    def _opt_float(field: str) -> float | None:
+        val = body.get(field)
+        if val is None or val == "":
+            return None
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            raise ValueError(f"Field {field!r} must be numeric.")
+
+    try:
+        monthly_limit_usd = _opt_float("monthly_limit_usd")
+        usage_usd = _opt_float("usage_usd")
+        remaining_usd = _opt_float("remaining_usd")
+    except ValueError as exc:
+        return (
+            jsonify({"status": "error", "code": "invalid_credit_field", "message": str(exc)}),
+            400,
+        )
+
+    try:
+        with _OPENROUTER_SYNC_LOCK:
+            or_status = seed_embedded_openrouter_provider(
+                api_key=api_key,
+                residency=residency,
+                base_url=base_url,
+                default_model=default_model,
+                monthly_limit_usd=monthly_limit_usd,
+                usage_usd=usage_usd,
+                remaining_usd=remaining_usd,
+                disabled=disabled,
+                force_default=force_default,
+            )
+    except OpenRouterConfigError as exc:
+        return (
+            jsonify({"status": "error", "code": "openrouter_config_error", "message": str(exc)}),
+            400,
+        )
+    except Exception as exc:
+        logger.exception("[InternalOps] Embedded OpenRouter sync failed")
+        return (
+            jsonify({"status": "error", "code": "openrouter_sync_failed", "message": str(exc)}),
+            500,
+        )
+
+    worm_record = _emit_internal_worm_safe(
+        "chirify_openrouter_synced",
+        {
+            "tenant_id": (os.getenv("CHIRIFY_TENANT_ID") or "").strip() or None,
+            "residency": or_status.get("residency"),
+            "base_url": or_status.get("base_url"),
+            "api_key": REDACTED_VALUE if api_key else None,
+            "api_key_fingerprint": or_status.get("api_key_fingerprint"),
+            "monthly_limit_usd": monthly_limit_usd,
+            "remaining_usd": remaining_usd,
+            "disabled": disabled,
+        },
+    )
+    return (
+        jsonify(
+            {
+                "status": "ok",
+                "openrouter": or_status,
+                "worm_audit": {
+                    "seq_no": worm_record.seq_no,
+                    "record_hash": worm_record.record_hash,
+                },
+            }
+        ),
+        200,
+    )
+
+
+
 
