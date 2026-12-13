@@ -214,14 +214,27 @@ def process_basket_order_with_auth(
         analyze_results = []
         total_orders = len(basket_data["orders"])
 
-        # Sort orders to prioritize BUY orders before SELL orders (same as live mode)
-        buy_orders = [
-            order for order in basket_data["orders"] if order.get("action", "").upper() == "BUY"
-        ]
-        sell_orders = [
-            order for order in basket_data["orders"] if order.get("action", "").upper() == "SELL"
-        ]
-        sorted_orders = buy_orders + sell_orders
+        preserve_order = bool(basket_data.get("preserve_order"))
+        order_priority = str(basket_data.get("order_priority") or "").strip().lower()
+        if preserve_order:
+            sorted_orders = list(basket_data["orders"])
+        else:
+            buy_orders = [
+                order for order in basket_data["orders"] if order.get("action", "").upper() == "BUY"
+            ]
+            sell_orders = [
+                order for order in basket_data["orders"] if order.get("action", "").upper() == "SELL"
+            ]
+            other_orders = [
+                order
+                for order in basket_data["orders"]
+                if order.get("action", "").upper() not in ("BUY", "SELL")
+            ]
+            sorted_orders = (
+                sell_orders + buy_orders + other_orders
+                if order_priority == "sell_first"
+                else buy_orders + sell_orders + other_orders
+            )
 
         # Pre-fetch all quotes in a single multiquotes call instead of
         # N individual REST calls (one per order). This reduces basket
@@ -325,6 +338,21 @@ def process_basket_order_with_auth(
 
         return True, response_data, 200
 
+    from services.chirify_live_gate import enforce_emergency_kill_switch_on_order
+
+    ks_refusal = enforce_emergency_kill_switch_on_order("basketorder")
+    if ks_refusal is not None:
+        _, error_response, status_code = ks_refusal
+        bus.publish(OrderFailedEvent(
+            mode="live",
+            api_type="basketorder",
+            request_data=basket_request_data,
+            response_data=error_response,
+            error_message=error_response["message"],
+            api_key=basket_data.get("apikey", ""),
+        ))
+        return False, error_response, status_code
+
     # Live mode - process actual orders
     broker_module = import_broker_module(broker)
     if broker_module is None:
@@ -339,50 +367,83 @@ def process_basket_order_with_auth(
         ))
         return False, error_response, 404
 
-    # Sort orders to prioritize BUY orders before SELL orders
-    buy_orders = [
-        order for order in basket_data["orders"] if order.get("action", "").upper() == "BUY"
-    ]
-    sell_orders = [
-        order for order in basket_data["orders"] if order.get("action", "").upper() == "SELL"
-    ]
-    sorted_orders = buy_orders + sell_orders
+    preserve_order = bool(basket_data.get("preserve_order"))
+    order_priority = str(basket_data.get("order_priority") or "").strip().lower()
+    if preserve_order:
+        sorted_orders = list(basket_data["orders"])
+    else:
+        buy_orders = [
+            order for order in basket_data["orders"] if order.get("action", "").upper() == "BUY"
+        ]
+        sell_orders = [
+            order for order in basket_data["orders"] if order.get("action", "").upper() == "SELL"
+        ]
+        other_orders = [
+            order
+            for order in basket_data["orders"]
+            if order.get("action", "").upper() not in ("BUY", "SELL")
+        ]
+        sorted_orders = (
+            sell_orders + buy_orders + other_orders
+            if order_priority == "sell_first"
+            else buy_orders + sell_orders + other_orders
+        )
 
     total_orders = len(sorted_orders)
 
-    # Prepare all orders with auth fields (BUY first, then SELL)
+    # Prepare all orders with auth fields
     orders_with_auth = [
         {**order, "apikey": api_key, "strategy": basket_data["strategy"]}
         for order in sorted_orders
     ]
 
-    # Place orders concurrently in batches of 10 with 1s delay between batches
-    BATCH_SIZE = 10
-    results = []
+    # Enforce sequential SELL-before-BUY phases when sell_first priority or preserve_order is requested
+    # so SELL proceeds release margin before BUY orders are transmitted. Keep BATCH_SIZE <= 8 (<10 OPS).
+    BATCH_SIZE = 8
+    results: list[dict[str, Any]] = []
 
-    for batch_start in range(0, total_orders, BATCH_SIZE):
-        if batch_start > 0:
-            time.sleep(1.0)  # Rate limit delay between batches
+    def _run_batch_group(group: list[dict[str, Any]], offset_base: int) -> None:
+        for batch_start in range(0, len(group), BATCH_SIZE):
+            if batch_start > 0 or results:
+                time.sleep(1.0)
+            batch = group[batch_start : batch_start + BATCH_SIZE]
+            with ThreadPoolExecutor(max_workers=len(batch)) as executor:
+                future_to_order = {
+                    executor.submit(
+                        place_single_order,
+                        order_data,
+                        broker_module,
+                        auth_token,
+                        total_orders,
+                        offset_base + batch_start + idx,
+                    ): order_data
+                    for idx, order_data in enumerate(batch)
+                }
+                for future in as_completed(future_to_order):
+                    result = future.result()
+                    if result:
+                        results.append(result)
 
-        batch = orders_with_auth[batch_start : batch_start + BATCH_SIZE]
-
-        with ThreadPoolExecutor(max_workers=len(batch)) as executor:
-            future_to_order = {
-                executor.submit(
-                    place_single_order, order_data, broker_module, auth_token, total_orders, batch_start + idx
-                ): order_data
-                for idx, order_data in enumerate(batch)
-            }
-
-            for future in as_completed(future_to_order):
-                result = future.result()
-                if result:
-                    results.append(result)
-
-    # Log the basket order results
-    response_data = {"status": "success", "results": results}
+    if order_priority == "sell_first" or preserve_order:
+        sell_phase = [o for o in orders_with_auth if str(o.get("action") or "").upper() == "SELL"]
+        other_phase = [o for o in orders_with_auth if str(o.get("action") or "").upper() != "SELL"]
+        if sell_phase:
+            _run_batch_group(sell_phase, 0)
+        if other_phase:
+            _run_batch_group(other_phase, len(sell_phase))
+    else:
+        _run_batch_group(orders_with_auth, 0)
 
     successful_orders = sum(1 for r in results if r.get("status") == "success")
+    all_failed = len(results) > 0 and successful_orders == 0
+    response_data = {
+        "status": "error" if all_failed else "success",
+        "results": results,
+    }
+    if all_failed:
+        response_data["message"] = "All basket order legs failed execution."
+        response_data["code"] = "basket_all_legs_failed"
+
     bus.publish(BasketCompletedEvent(
         mode="live",
         api_type="basketorder",
@@ -395,6 +456,8 @@ def process_basket_order_with_auth(
         api_key=original_data.get("apikey", ""),
     ))
 
+    if all_failed:
+        return False, response_data, 400
     return True, response_data, 200
 
 

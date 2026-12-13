@@ -2,6 +2,19 @@
 echo "[OpenAlgo] Starting up..."
 
 # ============================================
+# KUBERNETES EXTERNAL SECRETS OPERATOR (OPTIONAL)
+# ============================================
+# Source read-only ESO-mounted secrets when present before inspecting env vars
+ESO_ENV_FILE="${OPENALGO_ESO_ENV_FILE:-/run/secrets/openalgo/env}"
+if [ -f "$ESO_ENV_FILE" ] && [ -r "$ESO_ENV_FILE" ]; then
+    echo "[OpenAlgo] Loading External Secrets Operator environment from $ESO_ENV_FILE"
+    set -a
+    # shellcheck disable=SC1090
+    . "$ESO_ENV_FILE"
+    set +a
+fi
+
+# ============================================
 # RAILWAY/CLOUD ENVIRONMENT DETECTION & .env GENERATION
 # ============================================
 
@@ -226,7 +239,7 @@ BROKER_API_SECRET_MARKET = '${BROKER_API_SECRET_MARKET:-}'
 REDIRECT_URL = '${REDIRECT_URL}'
 
 # Valid Brokers Configuration
-VALID_BROKERS = '${VALID_BROKERS:-fivepaisa,fivepaisaxts,aliceblue,angel,arrow,compositedge,definedge,deltaexchange,dhan,dhan_sandbox,firstock,flattrade,fyers,groww,hdfcsecurities,hdfcsky,ibulls,iifl,iiflcapital,indmoney,jainamxts,kotak,motilal,mstock,nubra,nuvama,paytm,pocketful,rmoney,rupeezy,sahi,samco,shoonya,tradejini,tradesmart,upstox,wisdom,zebu,zerodha}'
+VALID_BROKERS = '${VALID_BROKERS:-alpaca,fivepaisa,fivepaisaxts,aliceblue,angel,arrow,compositedge,definedge,deltaexchange,dhan,dhan_sandbox,firstock,flattrade,fyers,groww,hdfcsecurities,hdfcsky,ibulls,iifl,iiflcapital,indmoney,jainamxts,kotak,motilal,mstock,nubra,nuvama,paytm,pocketful,rmoney,rupeezy,sahi,samco,shoonya,tradejini,tradesmart,upstox,wisdom,zebu,zerodha}'
 
 # Security Configuration
 APP_KEY = '${APP_KEY}'
@@ -504,12 +517,40 @@ else
 fi
 
 # ============================================
+# STARTUP SECURITY INVARIANTS
+# ============================================
+echo "[OpenAlgo] Verifying startup security invariants..."
+if ! /app/.venv/bin/python -m utils.startup_invariants; then
+    echo "[OpenAlgo] Startup security invariant check failed; startup aborted." >&2
+    exit 1
+fi
+
+# ============================================
+# CHIRIFY MANAGED POD HEADLESS BOOTSTRAP
+# ============================================
+case "$(printf '%s' "${CHIRIFY_MANAGED_POD:-}" | tr '[:upper:]' '[:lower:]')" in
+    true|1|yes|on)
+        echo "[OpenAlgo] Provisioning Chirify managed tenant pod..."
+        if ! /app/.venv/bin/python -m services.chirify_bootstrap_service; then
+            echo "[OpenAlgo] Chirify managed pod bootstrap failed; startup aborted." >&2
+            exit 1
+        fi
+        ;;
+esac
+
+# ============================================
 # WEBSOCKET PROXY SERVER
 # ============================================
-echo "[OpenAlgo] Starting WebSocket proxy server on port 8765..."
-/app/.venv/bin/python -m websocket_proxy.server &
-WEBSOCKET_PID=$!
-echo "[OpenAlgo] WebSocket proxy server started with PID $WEBSOCKET_PID"
+WS_MODE=$(printf '%s' "${WEBSOCKET_PROXY_MODE:-thread}" | tr '[:upper:]' '[:lower:]')
+if [ "$WS_MODE" != "thread" ]; then
+    echo "[OpenAlgo] Starting standalone WebSocket proxy server on port 8765..."
+    /app/.venv/bin/python -m websocket_proxy.server &
+    WEBSOCKET_PID=$!
+    echo "[OpenAlgo] WebSocket proxy server started with PID $WEBSOCKET_PID"
+else
+    echo "[OpenAlgo] WEBSOCKET_PROXY_MODE=thread -> skipping duplicate standalone websocket_proxy process."
+    WEBSOCKET_PID=""
+fi
 
 # ============================================
 # CLEANUP HANDLER

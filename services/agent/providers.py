@@ -267,6 +267,11 @@ def litellm_kwargs(row: Any, api_key: str | None = None) -> dict[str, Any]:
         kwargs["api_key"] = key
     if provider_spec(kind).needs_base_url:
         kwargs["api_base"] = base_url
+        if kind == "openai_compatible" and base_url and "openrouter.ai" in base_url.lower():
+            kwargs["extra_headers"] = {
+                "HTTP-Referer": "https://chirify.io",
+                "X-Title": "Chirify",
+            }
     kwargs.update(sampling_kwargs())
     return kwargs
 

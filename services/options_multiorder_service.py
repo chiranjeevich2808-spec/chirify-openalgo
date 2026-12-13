@@ -579,6 +579,13 @@ def process_multiorder_with_auth(
     Process options multi-order with provided authentication.
     BUY legs execute first, then SELL legs.
     """
+    if not get_analyze_mode():
+        from services.chirify_live_gate import enforce_emergency_kill_switch_on_order
+
+        ks_refusal = enforce_emergency_kill_switch_on_order("optionsmultiorder")
+        if ks_refusal is not None:
+            return ks_refusal
+
     # Prepare common data
     common_data = {
         "underlying": multiorder_data.get("underlying"),

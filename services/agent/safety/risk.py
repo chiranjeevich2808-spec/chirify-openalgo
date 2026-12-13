@@ -869,6 +869,16 @@ class RiskGuard:
 
     def _gate(self, limits: RiskLimits, analyzer_mode: bool | None) -> Verdict:
         """Checks 1 to 3: kill switch, trading enabled, analyzer mode."""
+        from services.chirify_live_gate import is_emergency_kill_switch_engaged
+
+        if is_emergency_kill_switch_engaged():
+            return _blocked(
+                RiskCode.KILL_SWITCH,
+                "Emergency compliance kill switch (CHIRIFY_EMERGENCY_KILL_SWITCH) is engaged; "
+                "all agent order execution is blocked.",
+                source="chirify_emergency_env",
+            )
+
         if limits.kill_switch_engaged:
             return _blocked(
                 RiskCode.KILL_SWITCH,

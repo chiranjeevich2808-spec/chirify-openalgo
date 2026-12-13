@@ -2447,6 +2447,12 @@ def _trading_capability(body: dict, surface: str) -> bool:
     Returns:
         True when mutating toolkits may be built for this run.
     """
+    from services.chirify_live_gate import is_emergency_kill_switch_engaged
+
+    if is_emergency_kill_switch_engaged():
+        return False
+    if str(surface or "").strip().lower() == "trading_chart":
+        return False
     asked = bool(body.get("trading_enabled", False))
     if not asked or surface != tools_module.SURFACE_VOICE:
         return asked
