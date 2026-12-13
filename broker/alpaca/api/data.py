@@ -129,3 +129,74 @@ def get_history(
         for b in bars
     ]
     return pd.DataFrame(rows)
+
+
+class BrokerData:
+    """OpenAlgo-standard BrokerData class for Alpaca Markets."""
+
+    def __init__(
+        self,
+        auth_token: str,
+        *,
+        api_secret: str | None = None,
+        client: httpx.Client | None = None,
+    ) -> None:
+        self.auth_token = auth_token
+        self.api_secret = api_secret
+        self._client = client
+
+    def get_quotes(self, symbol: str, exchange: str) -> dict[str, Any]:
+        return get_quotes(
+            symbol,
+            exchange,
+            self.auth_token,
+            api_secret=self.api_secret,
+            client=self._client,
+        )
+
+    def get_multiquotes(self, symbols: list[dict[str, str]]) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        for item in symbols:
+            sym = str(item.get("symbol") or "").strip()
+            exch = str(item.get("exchange") or "US_EQUITY").strip()
+            if not sym:
+                continue
+            try:
+                q = self.get_quotes(sym, exch)
+                results.append({"symbol": sym, "exchange": exch, "data": q})
+            except Exception as exc:
+                results.append({"symbol": sym, "exchange": exch, "error": str(exc)})
+        return results
+
+    def get_depth(self, symbol: str, exchange: str) -> dict[str, Any]:
+        q = self.get_quotes(symbol, exchange)
+        ltp = float(q.get("ltp") or 0.0)
+        bid = float(q.get("bid") or ltp)
+        ask = float(q.get("ask") or ltp)
+        return {
+            "bids": [{"price": bid, "quantity": 100}] if bid > 0 else [],
+            "asks": [{"price": ask, "quantity": 100}] if ask > 0 else [],
+            "ltp": ltp,
+            "volume": int(q.get("volume") or 0),
+            "oi": 0,
+        }
+
+    def get_history(
+        self,
+        symbol: str,
+        exchange: str,
+        interval: str,
+        start_date: str,
+        end_date: str,
+    ) -> pd.DataFrame:
+        return get_history(
+            symbol,
+            exchange,
+            interval,
+            start_date,
+            end_date,
+            self.auth_token,
+            api_secret=self.api_secret,
+            client=self._client,
+        )
+

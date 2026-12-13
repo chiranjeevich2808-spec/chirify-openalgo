@@ -519,3 +519,20 @@ def enforce_live_mode_transition(
     if not verdict.allowed:
         raise LiveGateBlockedError(verdict)
     return verdict
+
+
+def enforce_emergency_kill_switch_on_order(
+    api_type: str = "order",
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[bool, dict[str, Any], int] | None:
+    """Return a 403 refusal tuple when the emergency kill switch is engaged in live mode."""
+    if not is_emergency_kill_switch_engaged(env):
+        return None
+    error_response = {
+        "status": "error",
+        "code": "emergency_kill_switch_engaged",
+        "message": f"Emergency compliance kill switch is engaged; live {api_type} blocked.",
+    }
+    return False, error_response, 403
+

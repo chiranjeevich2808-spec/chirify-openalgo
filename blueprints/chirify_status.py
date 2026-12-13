@@ -278,7 +278,7 @@ def _resolve_ib_gateway_readiness_gauge() -> int:
     if raw_env:
         return 1 if is_truthy(raw_env) else 0
 
-    return 1
+    return 0
 
 
 @chirify_probes_bp.route("/healthz", methods=["GET", "HEAD"])

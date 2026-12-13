@@ -338,6 +338,21 @@ def process_basket_order_with_auth(
 
         return True, response_data, 200
 
+    from services.chirify_live_gate import enforce_emergency_kill_switch_on_order
+
+    ks_refusal = enforce_emergency_kill_switch_on_order("basketorder")
+    if ks_refusal is not None:
+        _, error_response, status_code = ks_refusal
+        bus.publish(OrderFailedEvent(
+            mode="live",
+            api_type="basketorder",
+            request_data=basket_request_data,
+            response_data=error_response,
+            error_message=error_response["message"],
+            api_key=basket_data.get("apikey", ""),
+        ))
+        return False, error_response, status_code
+
     # Live mode - process actual orders
     broker_module = import_broker_module(broker)
     if broker_module is None:

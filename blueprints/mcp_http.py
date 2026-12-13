@@ -909,6 +909,7 @@ def _dispatch_tool_call(
             needed=needed,
             client_id=client_id,
             jti=jti,
+            granted_scopes=granted_scopes,
         )
     finally:
         _release_tool_call()
@@ -923,9 +924,79 @@ def _run_tool_call(
     needed: str,
     client_id: str,
     jti: str | None,
+    granted_scopes: list[str] | None = None,
 ):
     """Check the quota, run one tool and audit it. Holds a tool-call slot."""
+    from services.chirify_agent_guard import (
+        ALL_ORDER_MUTATING_TOOL_NAMES,
+        Gate3Policy,
+        PromptBlindOrderGuard,
+        verify_remote_mcp_transport,
+    )
+    from services.chirify_live_gate import is_emergency_kill_switch_engaged
     from utils.mcp_tool_registry import SCOPE_WRITE_ORDERS
+
+    is_order_mutation = tool_name in ALL_ORDER_MUTATING_TOOL_NAMES or needed == SCOPE_WRITE_ORDERS
+    if is_order_mutation:
+        if is_emergency_kill_switch_engaged():
+            return _jsonrpc_error(
+                rpc_id,
+                -32000,
+                "emergency_kill_switch_engaged",
+                data={"tool": tool_name},
+            )
+        if os.getenv("CHIRIFY_MANAGED_POD", "").strip().lower() in {"true", "1", "yes", "on"}:
+            forwarded_proto = (
+                (request.headers.get("X-Forwarded-Proto") or request.scheme or "http")
+                .split(",")[0]
+                .strip()
+            )
+            endpoint_url = f"{forwarded_proto}://{request.host}{request.path}"
+            totp_header = (request.headers.get("X-Chirify-TOTP-Verified") or "").strip().lower()
+            v1 = verify_remote_mcp_transport(
+                transport="streamable_http",
+                url=endpoint_url,
+                bearer_scopes=granted_scopes if granted_scopes is not None else [needed],
+                totp_verified=totp_header in {"true", "1", "yes", "on"},
+                tool_name=tool_name,
+            )
+            if not v1.allowed:
+                return _jsonrpc_error(
+                    rpc_id,
+                    -32000,
+                    v1.code,
+                    data={"reason": v1.reason, "tool": tool_name},
+                )
+            if all(k in arguments for k in ("symbol", "exchange", "action", "quantity")):
+                try:
+                    qty = int(arguments["quantity"])
+                except (TypeError, ValueError):
+                    return _jsonrpc_error(
+                        rpc_id,
+                        -32000,
+                        "invalid_quantity",
+                        data={"reason": "Order quantity must be an integer.", "tool": tool_name},
+                    )
+                g3 = PromptBlindOrderGuard(Gate3Policy()).validate_order(
+                    symbol=str(arguments["symbol"]),
+                    exchange=str(arguments["exchange"]),
+                    action=str(arguments["action"]),
+                    quantity=qty,
+                    product=str(arguments.get("product") or "CNC"),
+                    price_type=str(
+                        arguments.get("pricetype") or arguments.get("price_type") or "MARKET"
+                    ),
+                    price=arguments.get("price"),
+                    trigger_price=arguments.get("trigger_price"),
+                    ltp=arguments.get("ltp"),
+                )
+                if not g3.allowed:
+                    return _jsonrpc_error(
+                        rpc_id,
+                        -32000,
+                        g3.code,
+                        data={"reason": g3.reason, "tool": tool_name},
+                    )
 
     # Per-token-per-scope rate limit (security review finding C-2).
     # The dispatcher-level @limiter.limit on mcp_dispatch caps the

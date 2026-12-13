@@ -387,19 +387,22 @@ def export_parquet_endpoint():
         },
     )
 
-    return (
-        jsonify(
-            {
-                "status": "success",
-                "snapshot": snapshot.as_dict(),
-                "worm_audit": {
-                    "seq_no": worm_record.seq_no,
-                    "record_hash": worm_record.record_hash,
-                },
-            }
-        ),
-        200,
-    )
+    resp_payload: dict[str, Any] = {
+        "status": "success",
+        "snapshot": snapshot.as_dict(),
+        "worm_audit": {
+            "seq_no": worm_record.seq_no,
+            "record_hash": worm_record.record_hash,
+        },
+    }
+    if bool(body.get("return_base64")):
+        pq_path = Path(snapshot.parquet_path)
+        if pq_path.is_file() and pq_path.stat().st_size <= 25 * 1024 * 1024:
+            raw_bytes = pq_path.read_bytes()
+            resp_payload["parquet_base64"] = base64.b64encode(raw_bytes).decode("ascii")
+            resp_payload["size_bytes"] = len(raw_bytes)
+
+    return jsonify(resp_payload), 200
 
 
 def _decode_token_metadata(token: str) -> tuple[str | None, str | None, str | None]:
@@ -2913,7 +2916,14 @@ def openrouter_embedded_sync():
 
     api_key = str(body.get("api_key") or "").strip() or None
     residency = str(body.get("residency") or "GLOBAL").strip().upper()
-    base_url = str(body.get("base_url") or "").strip() or None
+    raw_base = str(body.get("base_url") or body.get("inference_endpoint") or "").strip()
+    if raw_base and "://" not in raw_base:
+        host = raw_base.rstrip("/")
+        if host.endswith("/api/v1"):
+            raw_base = f"https://{host}"
+        else:
+            raw_base = f"https://{host}/api/v1"
+    base_url = raw_base or None
     default_model = str(body.get("default_model") or "anthropic/claude-sonnet-4").strip()
     disabled = bool(body.get("disabled", False))
     force_default = bool(body.get("force_default", False))
@@ -2924,8 +2934,8 @@ def openrouter_embedded_sync():
             return None
         try:
             return float(val)
-        except (TypeError, ValueError):
-            raise ValueError(f"Field {field!r} must be numeric.")
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Field {field!r} must be numeric.") from exc
 
     try:
         monthly_limit_usd = _opt_float("monthly_limit_usd")
@@ -2988,6 +2998,401 @@ def openrouter_embedded_sync():
         ),
         200,
     )
+
+
+@internal_ops_bp.route("/broker/configure", methods=["POST"])
+def configure_broker_endpoint():
+    """Configure the tenant's active broker & session credentials inside this isolated pod."""
+    from database.auth_db import init_db as init_auth_db
+    from database.auth_db import upsert_auth
+    from utils.plugin_loader import load_broker_capabilities
+
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        return (
+            jsonify(
+                {
+                    "status": "error",
+                    "code": "invalid_payload",
+                    "message": "Request body must be a JSON object.",
+                }
+            ),
+            400,
+        )
+
+    broker = str(body.get("broker") or "").strip().lower()
+    if len(broker) < 2:
+        return (
+            jsonify(
+                {
+                    "status": "error",
+                    "code": "invalid_broker",
+                    "message": "Field 'broker' is required.",
+                }
+            ),
+            400,
+        )
+
+    try:
+        caps = load_broker_capabilities()
+    except Exception:
+        caps = {}
+    known_brokers = set(caps.keys()) | {"chirify_sandbox", "alpaca", "ibkr", "ccxt", "zerodha", "dhan", "upstox", "angel", "fyers", "deltaexchange"}
+    if broker not in known_brokers:
+        return (
+            jsonify(
+                {
+                    "status": "error",
+                    "code": "unsupported_broker",
+                    "message": f"Unknown broker plugin {broker!r}.",
+                }
+            ),
+            400,
+        )
+
+    os.environ["BROKER"] = broker
+    api_key = str(body.get("api_key") or "").strip()
+    api_secret = str(body.get("api_secret") or "").strip()
+    auth_token = str(body.get("auth_token") or "").strip()
+    username = str(body.get("username") or os.getenv("CHIRIFY_ADMIN_USER") or "chirify_owner").strip()
+    if api_key:
+        os.environ["BROKER_API_KEY"] = api_key
+    if api_secret:
+        os.environ["BROKER_API_SECRET"] = api_secret
+
+    token_persisted = False
+    resolved_token = auth_token or api_key
+    if resolved_token:
+        try:
+            init_auth_db()
+            upsert_auth(username, resolved_token, broker)
+            token_persisted = True
+        except Exception as exc:
+            logger.warning(f"[InternalOps] Broker auth_db upsert fallback: {exc}")
+
+    worm_record = _emit_internal_worm_safe(
+        "broker_configured",
+        {
+            "broker": broker,
+            "username": username,
+            "token_persisted": token_persisted,
+            "has_api_key": bool(api_key),
+        },
+    )
+    return (
+        jsonify(
+            {
+                "status": "ok",
+                "broker": broker,
+                "configured": True,
+                "token_persisted": token_persisted,
+                "worm_audit": {
+                    "seq_no": worm_record.seq_no,
+                    "record_hash": worm_record.record_hash,
+                },
+            }
+        ),
+        200,
+    )
+
+
+@internal_ops_bp.route("/sandbox/verified-fills", methods=["GET"])
+def verified_sandbox_fills_endpoint():
+    """Count genuinely filled paper orders in this pod's SQLite SandboxOrders table."""
+    from database.sandbox_db import Base, SandboxOrders, db_session, engine
+
+    Base.metadata.create_all(bind=engine)
+    session = db_session()
+    try:
+        rows = (
+            session.query(SandboxOrders)
+            .filter(SandboxOrders.order_status.in_(["complete", "COMPLETE", "filled", "FILLED"]))
+            .order_by(SandboxOrders.id.desc())
+            .all()
+        )
+        fills = [
+            {
+                "orderid": r.orderid,
+                "symbol": r.symbol,
+                "exchange": r.exchange,
+                "action": r.action,
+                "quantity": int(r.quantity or 0),
+                "average_price": float(r.average_price or 0.0),
+                "order_status": r.order_status,
+            }
+            for r in rows
+        ]
+    finally:
+        db_session.remove()
+
+    count = len(fills)
+    return (
+        jsonify(
+            {
+                "status": "ok",
+                "verified_fills": count,
+                "qualified": count >= 5,
+                "min_required_fills": 5,
+                "fills": fills[:25],
+            }
+        ),
+        200,
+    )
+
+
+def _norm_rebalance_ticker(raw: str) -> str:
+    tok = str(raw or "").strip().upper()
+    for sfx in (".NS", ".BO"):
+        if tok.endswith(sfx):
+            tok = tok[: -len(sfx)]
+    return tok.replace("/USDT:USDT", "USDT").replace("/USDT", "USDT")
+
+
+@internal_ops_bp.route("/qlib/rebalance-signals", methods=["POST"])
+def qlib_rebalance_signals_endpoint():
+    """Translate Qlib top-K weights/signals into SELL-first delta basket orders guarded by Gate 3 RMS."""
+    if chirify_live_gate.is_emergency_kill_switch_engaged():
+        return (
+            jsonify(
+                {
+                    "status": "error",
+                    "code": "emergency_kill_switch_engaged",
+                    "message": "EU DORA Art. 30 emergency kill-switch is engaged; Qlib rebalance execution is halted.",
+                }
+            ),
+            403,
+        )
+
+    from database.settings_db import get_analyze_mode
+    from services import basket_order_service
+    from services.chirify_agent_guard import Gate3Policy, PromptBlindOrderGuard
+
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        return jsonify({"status": "error", "code": "invalid_payload", "message": "Body must be JSON object."}), 400
+
+    raw_signals = body.get("signals") or body.get("target_weights") or []
+    if not isinstance(raw_signals, list) or not raw_signals:
+        return (
+            jsonify(
+                {
+                    "status": "error",
+                    "code": "missing_signals",
+                    "message": "Non-empty 'signals' or 'target_weights' list is required.",
+                }
+            ),
+            400,
+        )
+
+    default_exchange = str(body.get("exchange") or "NSE").strip().upper()
+    default_product = str(body.get("product") or "CNC").strip().upper()
+    strategy_name = str(body.get("strategy") or "QlibRebalance").strip() or "QlibRebalance"
+    dry_run = bool(body.get("dry_run", True))
+    analyze_mode = bool(get_analyze_mode())
+    username = str(body.get("username") or os.getenv("CHIRIFY_ADMIN_USER") or "chirify_owner").strip()
+
+    capital_allocation = body.get("capital_allocation")
+    resolved_capital = float(capital_allocation) if capital_allocation is not None else 0.0
+    if resolved_capital <= 0.0:
+        if analyze_mode:
+            try:
+                from services.sandbox_service import get_user_funds
+
+                funds = get_user_funds(username) or {}
+                resolved_capital = float(funds.get("availablecash") or 1_000_000.0)
+            except Exception:
+                resolved_capital = 1_000_000.0
+        else:
+            resolved_capital = 1_000_000.0
+
+    # Resolve current portfolio quantities (override -> Sandbox PositionManager + HoldingsManager)
+    current_qty_by_sym: dict[str, int] = {}
+    override_positions = body.get("current_positions")
+    if isinstance(override_positions, dict):
+        for sym_k, qty_v in override_positions.items():
+            clean = _norm_rebalance_ticker(sym_k)
+            if clean:
+                current_qty_by_sym[clean] = int(float(qty_v or 0))
+    elif isinstance(override_positions, list):
+        for item in override_positions:
+            if isinstance(item, dict) and item.get("symbol"):
+                clean = _norm_rebalance_ticker(str(item["symbol"]))
+                current_qty_by_sym[clean] = int(float(item.get("quantity") or 0))
+    elif analyze_mode:
+        try:
+            from sandbox.holdings_manager import HoldingsManager
+            from sandbox.position_manager import PositionManager
+
+            pm = PositionManager(username)
+            for p in pm.get_open_positions() or []:
+                psym = _norm_rebalance_ticker(str(p.get("symbol") or ""))
+                if psym:
+                    current_qty_by_sym[psym] = current_qty_by_sym.get(psym, 0) + int(float(p.get("quantity") or 0))
+            hm = HoldingsManager(username)
+            for h in hm.get_holdings() or []:
+                hsym = _norm_rebalance_ticker(str(h.get("symbol") or ""))
+                if hsym and hsym not in current_qty_by_sym:
+                    current_qty_by_sym[hsym] = int(float(h.get("quantity") or 0))
+        except Exception as exc:
+            logger.debug(f"[InternalOps] Rebalance sandbox position lookup fallback: {exc}")
+
+    # Build target quantities from weights/signals
+    target_meta: dict[str, dict[str, Any]] = {}
+    for item in raw_signals:
+        if not isinstance(item, dict) or not item.get("symbol"):
+            continue
+        sym = _norm_rebalance_ticker(str(item["symbol"]))
+        exch = str(item.get("exchange") or default_exchange).strip().upper()
+        prod = str(item.get("product") or default_product).strip().upper()
+        px = float(item.get("price") or item.get("close") or 0.0)
+        if item.get("target_qty") is not None:
+            tgt_qty = max(0, int(item["target_qty"]))
+        else:
+            weight = max(0.0, float(item.get("weight") or 0.0))
+            eff_px = px if px > 0.0 else 1000.0
+            tgt_qty = max(0, int((resolved_capital * weight) // eff_px))
+        target_meta[sym] = {
+            "symbol": sym,
+            "exchange": exch,
+            "product": prod,
+            "price": px if px > 0.0 else 1000.0,
+            "target_qty": tgt_qty,
+        }
+
+    all_syms = sorted(set(target_meta.keys()) | set(current_qty_by_sym.keys()))
+    sell_orders: list[dict[str, Any]] = []
+    buy_orders: list[dict[str, Any]] = []
+    for sym in all_syms:
+        cur_q = int(current_qty_by_sym.get(sym, 0))
+        meta = target_meta.get(sym)
+        tgt_q = int(meta["target_qty"]) if meta is not None else 0
+        delta = tgt_q - cur_q
+        if delta == 0:
+            continue
+        leg = {
+            "symbol": sym,
+            "exchange": meta["exchange"] if meta is not None else default_exchange,
+            "action": "SELL" if delta < 0 else "BUY",
+            "quantity": str(abs(delta)),
+            "pricetype": "MARKET",
+            "product": meta["product"] if meta is not None else default_product,
+            "price": "0",
+            "trigger_price": "0",
+            "reference_price": meta["price"] if meta is not None else 1000.0,
+        }
+        if delta < 0:
+            sell_orders.append(leg)
+        else:
+            buy_orders.append(leg)
+
+    # Strict SELL-first order execution sequence
+    ordered_legs = [*sell_orders, *buy_orders]
+
+    # Prompt-blind Gate 3 validation across all legs
+    max_notional_dec = Decimal(str(body.get("max_order_notional") or os.getenv("CHIRIFY_MAX_ORDER_NOTIONAL") or "500000"))
+    max_qty = int(body.get("max_quantity") or os.getenv("CHIRIFY_MAX_ORDER_QTY") or 10000)
+    policy = Gate3Policy(
+        max_order_notional=max_notional_dec,
+        max_quantity=max_qty,
+        max_orders_per_second=9,
+        require_reference_price=False,
+    )
+    guard = PromptBlindOrderGuard(policy)
+    for leg in ordered_legs:
+        ref_dec = Decimal(str(leg["reference_price"]))
+        verdict = guard.validate_order(
+            symbol=leg["symbol"],
+            exchange=leg["exchange"],
+            action=leg["action"],
+            quantity=int(leg["quantity"]),
+            product=leg["product"],
+            price_type=leg["pricetype"],
+            price=ref_dec,
+            ltp=ref_dec,
+        )
+        if not verdict.allowed:
+            _emit_internal_worm_safe(
+                "qlib_rebalance_gate3_rejected",
+                {"symbol": leg["symbol"], "action": leg["action"], "code": verdict.code, "reason": verdict.reason},
+            )
+            return (
+                jsonify(
+                    {
+                        "status": "error",
+                        "code": verdict.code,
+                        "message": verdict.reason,
+                        "symbol": leg["symbol"],
+                    }
+                ),
+                403,
+            )
+
+    clean_basket_orders = [
+        {k: v for k, v in leg.items() if k != "reference_price"} for leg in ordered_legs
+    ]
+    execution_result: dict[str, Any] | None = None
+    if not dry_run and clean_basket_orders:
+        api_key = str(body.get("api_key") or os.getenv("CHIRIFY_POD_API_KEY") or "").strip()
+        auth_token = str(body.get("auth_token") or "sandbox_auth").strip()
+        broker = str(body.get("broker") or os.getenv("BROKER") or "chirify_sandbox").strip().lower()
+        ok, basket_resp, code = basket_order_service.process_basket_order_with_auth(
+            {
+                "apikey": api_key,
+                "strategy": strategy_name,
+                "orders": clean_basket_orders,
+                "preserve_order": True,
+                "order_priority": "sell_first",
+            },
+            auth_token,
+            broker,
+            {"strategy": strategy_name, "orders": clean_basket_orders},
+        )
+        execution_result = {"success": ok, "status_code": code, **basket_resp}
+        if not ok or code >= 400:
+            return (
+                jsonify(
+                    {
+                        "status": "error",
+                        "code": basket_resp.get("code") or "basket_execution_failed",
+                        "message": basket_resp.get("message") or "Basket rebalance execution failed.",
+                        "orders": clean_basket_orders,
+                        "execution_result": execution_result,
+                    }
+                ),
+                code if code >= 400 else 400,
+            )
+
+    worm_record = _emit_internal_worm_safe(
+        "qlib_rebalance_signals_received",
+        {
+            "dry_run": dry_run,
+            "strategy": strategy_name,
+            "orders_count": len(clean_basket_orders),
+            "sell_count": len(sell_orders),
+            "buy_count": len(buy_orders),
+            "executed": bool(not dry_run and execution_result),
+        },
+    )
+    return (
+        jsonify(
+            {
+                "status": "ok",
+                "dry_run": dry_run,
+                "analyze_mode": analyze_mode,
+                "capital_allocation": resolved_capital,
+                "orders_count": len(clean_basket_orders),
+                "sell_first_verified": True,
+                "orders": clean_basket_orders,
+                "execution_result": execution_result,
+                "worm_audit": {
+                    "seq_no": worm_record.seq_no,
+                    "record_hash": worm_record.record_hash,
+                },
+            }
+        ),
+        200,
+    )
+
 
 
 
