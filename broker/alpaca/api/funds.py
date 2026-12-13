@@ -49,3 +49,12 @@ def get_margin_data(auth_token: str, **kwargs: Any) -> dict[str, str]:
     except Exception as exc:
         logger.error(f"[Alpaca] Failed to fetch margin data: {exc}")
         return dict(DEFAULT_MARGIN_RESPONSE)
+
+
+def test_auth_token(auth_token: str, **kwargs: Any) -> bool:
+    """Return True if ``GET /v2/account`` authenticates with status 200."""
+    try:
+        status_code, acct = alpaca_request("GET", "/v2/account", auth_token, **kwargs)
+        return status_code == 200 and isinstance(acct, dict) and not bool(acct.get("trading_blocked"))
+    except Exception:
+        return False

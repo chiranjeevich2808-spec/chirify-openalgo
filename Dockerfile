@@ -10,12 +10,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl build-essential && \
     apt-get clean && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-COPY pyproject.toml .
+COPY pyproject.toml uv.lock ./
 # create isolated virtual-env with uv, then add gunicorn and eventlet with compatible versions
 RUN pip install --no-cache-dir uv && \
     uv venv .venv && \
     uv pip install --upgrade pip && \
-    uv sync && \
+    uv sync --frozen --no-dev && \
     uv pip install "gunicorn>=25.0,<26" "eventlet==0.41.2" && \
     rm -rf /root/.cache
 

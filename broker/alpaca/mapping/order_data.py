@@ -17,6 +17,16 @@ _STATUS_MAP: dict[str, str] = {
 }
 
 
+def _num_qty(value: Any) -> int | float:
+    try:
+        f = float(value or 0)
+    except (TypeError, ValueError):
+        return 0
+    if f.is_integer():
+        return int(f)
+    return round(f, 8)
+
+
 def _norm_exchange(asset_class: str | None) -> str:
     cls = str(asset_class or "us_equity").strip().lower()
     if cls == "crypto":
@@ -49,8 +59,8 @@ def map_order_data(order_data: Any) -> list[dict[str, Any]]:
                 "symbol": str(row.get("symbol") or "").upper(),
                 "exchange": str(row.get("exchange") or _norm_exchange(row.get("asset_class"))).upper(),
                 "action": str(row.get("side") or row.get("action") or "BUY").upper(),
-                "quantity": int(float(row.get("qty") or row.get("quantity") or 0)),
-                "filled_quantity": int(float(row.get("filled_qty") or row.get("filled_quantity") or 0)),
+                "quantity": _num_qty(row.get("qty") or row.get("quantity") or 0),
+                "filled_quantity": _num_qty(row.get("filled_qty") or row.get("filled_quantity") or 0),
                 "price": float(row.get("limit_price") or row.get("price") or 0.0),
                 "average_price": float(row.get("filled_avg_price") or row.get("average_price") or 0.0),
                 "trigger_price": float(row.get("stop_price") or row.get("trigger_price") or 0.0),
@@ -115,7 +125,7 @@ def map_trade_data(trade_data: Any) -> list[dict[str, Any]]:
                 "symbol": str(row.get("symbol") or "").upper(),
                 "exchange": str(row.get("exchange") or _norm_exchange(row.get("asset_class"))).upper(),
                 "action": str(row.get("side") or row.get("action") or "BUY").upper(),
-                "quantity": int(qty),
+                "quantity": _num_qty(qty),
                 "average_price": avg,
                 "trade_value": round(qty * avg, 2),
                 "product": "CNC",
@@ -142,9 +152,9 @@ def map_position_data(position_data: Any) -> list[dict[str, Any]]:
     for row in raw_rows:
         if not isinstance(row, dict):
             continue
-        raw_qty = float(row.get("qty") or row.get("quantity") or 0)
+        raw_qty = _num_qty(row.get("qty") or row.get("quantity") or 0)
         side = str(row.get("side") or "").lower()
-        signed_qty = -abs(int(raw_qty)) if side == "short" else int(raw_qty)
+        signed_qty = -abs(raw_qty) if side == "short" else raw_qty
         mapped.append(
             {
                 "symbol": str(row.get("symbol") or "").upper(),

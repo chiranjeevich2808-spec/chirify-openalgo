@@ -49,8 +49,10 @@ def get_quotes(
         )
         snap = resp.json() if resp.status_code == 200 else {}
     else:
+        feed = os.getenv("ALPACA_DATA_FEED", "iex").strip() or "iex"
         resp = http.get(
             f"{MARKET_DATA_BASE_URL}/v2/stocks/{norm_sym}/snapshot",
+            params={"feed": feed},
             headers=headers,
             timeout=15.0,
         )
@@ -85,33 +87,77 @@ def get_history(
     api_secret: str | None = None,
     client: httpx.Client | None = None,
 ) -> pd.DataFrame:
-    """Fetch historical OHLCV bars as a normalized OpenAlgo DataFrame."""
+    """Fetch historical OHLCV bars as a normalized OpenAlgo DataFrame with pagination."""
     secret = (api_secret if api_secret is not None else os.getenv("BROKER_API_SECRET", "")).strip()
     endpoint = resolve_alpaca_environment(auth_token)
     headers = build_alpaca_headers(endpoint.api_key, secret)
     norm_sym = normalize_alpaca_symbol(symbol, exchange)
     exch = (exchange or "US_EQUITY").strip().upper()
 
-    tf_map = {"1m": "1Min", "5m": "5Min", "15m": "15Min", "30m": "30Min", "1h": "1Hour", "D": "1Day"}
-    timeframe = tf_map.get(interval, "1Day")
+    timeframe = BrokerData.timeframe_map.get(interval, "1Day")
     http = client or get_httpx_client()
+    feed = os.getenv("ALPACA_DATA_FEED", "iex").strip() or "iex"
 
-    if exch == "CRYPTO":
-        resp = http.get(
-            f"{MARKET_DATA_BASE_URL}/v1beta3/crypto/us/bars",
-            params={"symbols": norm_sym, "timeframe": timeframe, "start": start_date, "end": end_date},
-            headers=headers,
-            timeout=20.0,
-        )
-        bars = (resp.json().get("bars") or {}).get(norm_sym, []) if resp.status_code == 200 else []
-    else:
-        resp = http.get(
-            f"{MARKET_DATA_BASE_URL}/v2/stocks/{norm_sym}/bars",
-            params={"timeframe": timeframe, "start": start_date, "end": end_date},
-            headers=headers,
-            timeout=20.0,
-        )
-        bars = resp.json().get("bars", []) if resp.status_code == 200 else []
+    bars: list[dict[str, Any]] = []
+    page_token: str | None = None
+    for _ in range(20):
+        if exch == "CRYPTO":
+            params: dict[str, Any] = {
+                "symbols": norm_sym,
+                "timeframe": timeframe,
+                "start": start_date,
+                "end": end_date,
+            }
+            if page_token:
+                params["page_token"] = page_token
+            resp = http.get(
+                f"{MARKET_DATA_BASE_URL}/v1beta3/crypto/us/bars",
+                params=params,
+                headers=headers,
+                timeout=20.0,
+            )
+            payload = resp.json() if resp.status_code == 200 else {}
+            page_bars = (payload.get("bars") or {}).get(norm_sym, []) if isinstance(payload, dict) else []
+        elif exch == "US_OPTIONS":
+            params = {
+                "symbols": norm_sym,
+                "timeframe": timeframe,
+                "start": start_date,
+                "end": end_date,
+            }
+            if page_token:
+                params["page_token"] = page_token
+            resp = http.get(
+                f"{MARKET_DATA_BASE_URL}/v1beta1/options/bars",
+                params=params,
+                headers=headers,
+                timeout=20.0,
+            )
+            payload = resp.json() if resp.status_code == 200 else {}
+            page_bars = (payload.get("bars") or {}).get(norm_sym, []) if isinstance(payload, dict) else []
+        else:
+            params = {
+                "timeframe": timeframe,
+                "start": start_date,
+                "end": end_date,
+                "feed": feed,
+            }
+            if page_token:
+                params["page_token"] = page_token
+            resp = http.get(
+                f"{MARKET_DATA_BASE_URL}/v2/stocks/{norm_sym}/bars",
+                params=params,
+                headers=headers,
+                timeout=20.0,
+            )
+            payload = resp.json() if resp.status_code == 200 else {}
+            page_bars = payload.get("bars", []) if isinstance(payload, dict) else []
+
+        if page_bars:
+            bars.extend(page_bars)
+        page_token = payload.get("next_page_token") if isinstance(payload, dict) else None
+        if not page_token:
+            break
 
     if not bars:
         return pd.DataFrame(columns=["timestamp", "open", "high", "low", "close", "volume", "oi"])
@@ -133,6 +179,19 @@ def get_history(
 
 class BrokerData:
     """OpenAlgo-standard BrokerData class for Alpaca Markets."""
+
+    timeframe_map: dict[str, str] = {
+        "1m": "1Min",
+        "3m": "3Min",
+        "5m": "5Min",
+        "15m": "15Min",
+        "30m": "30Min",
+        "1h": "1Hour",
+        "D": "1Day",
+        "1d": "1Day",
+        "W": "1Week",
+        "M": "1Month",
+    }
 
     def __init__(
         self,

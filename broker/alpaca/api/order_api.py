@@ -275,12 +275,16 @@ def close_all_positions(
     return {"status": "error", "message": f"Close positions failed ({status_code})"}, status_code
 
 
-def get_order_book(auth: str, **kwargs: Any) -> list[dict[str, Any]]:
+def get_order_book(auth: str, *, raise_on_error: bool = False, **kwargs: Any) -> list[dict[str, Any]]:
     """Fetch open + closed orders for today."""
     status_code, body = alpaca_request(
         "GET", "/v2/orders", auth, params={"status": "all", "limit": 200}, **kwargs
     )
-    return body if status_code == 200 and isinstance(body, list) else []
+    if status_code != 200 or not isinstance(body, list):
+        if raise_on_error:
+            raise RuntimeError(f"Alpaca GET /v2/orders failed with HTTP {status_code}.")
+        return []
+    return body
 
 
 def get_trade_book(auth: str, **kwargs: Any) -> list[dict[str, Any]]:
@@ -289,10 +293,14 @@ def get_trade_book(auth: str, **kwargs: Any) -> list[dict[str, Any]]:
     return [o for o in orders if isinstance(o, dict) and o.get("status") == "filled"]
 
 
-def get_positions(auth: str, **kwargs: Any) -> list[dict[str, Any]]:
+def get_positions(auth: str, *, raise_on_error: bool = False, **kwargs: Any) -> list[dict[str, Any]]:
     """Fetch open positions via ``GET /v2/positions``."""
     status_code, body = alpaca_request("GET", "/v2/positions", auth, **kwargs)
-    return body if status_code == 200 and isinstance(body, list) else []
+    if status_code != 200 or not isinstance(body, list):
+        if raise_on_error:
+            raise RuntimeError(f"Alpaca GET /v2/positions failed with HTTP {status_code}.")
+        return []
+    return body
 
 
 def get_holdings(auth: str, **kwargs: Any) -> list[dict[str, Any]]:
@@ -300,24 +308,53 @@ def get_holdings(auth: str, **kwargs: Any) -> list[dict[str, Any]]:
     return [p for p in get_positions(auth, **kwargs) if str(p.get("side", "")).lower() == "long"]
 
 
+def get_open_position(
+    tradingsymbol: str,
+    exchange: str,
+    product: str,
+    auth: str,
+    **kwargs: Any,
+) -> str:
+    """Return signed open quantity string for ``tradingsymbol`` (fail-closed if position read errors)."""
+    sym = normalize_alpaca_symbol(str(tradingsymbol or ""), str(exchange or "US_EQUITY"))
+    norm_lookup = sym.replace("/", "")
+    positions = get_positions(auth, raise_on_error=True, **kwargs)
+    for pos in positions:
+        psym = str(pos.get("symbol", "")).upper().replace("/", "")
+        if psym == norm_lookup:
+            qty = float(pos.get("qty") or 0)
+            signed = -abs(qty) if str(pos.get("side", "")).lower() == "short" else abs(qty)
+            return str(int(signed)) if signed.is_integer() else str(signed)
+    return "0"
+
+
 def place_smartorder_api(
     data: Mapping[str, Any], auth: str, **kwargs: Any
 ) -> tuple[_RespShim | None, dict[str, Any], str | None]:
-    """Adjust current position toward target ``position_size``."""
+    """Adjust current position toward target ``position_size``, failing closed on position read errors."""
     target = float(data.get("position_size") or 0)
     sym = normalize_alpaca_symbol(
         str(data.get("symbol") or ""), str(data.get("exchange") or "US_EQUITY")
     )
+    try:
+        positions = get_positions(auth, raise_on_error=True, **kwargs)
+    except Exception as exc:
+        return (
+            _RespShim(502),
+            {"status": "error", "message": f"Failed to verify Alpaca open positions: {exc}"},
+            None,
+        )
+
     current = 0.0
-    for pos in get_positions(auth, **kwargs):
-        if str(pos.get("symbol", "")).upper() == sym.replace("/", ""):
+    for pos in positions:
+        if str(pos.get("symbol", "")).upper().replace("/", "") == sym.replace("/", ""):
             qty = float(pos.get("qty") or 0)
             current = -abs(qty) if str(pos.get("side", "")).lower() == "short" else abs(qty)
             break
 
     delta = target - current
     if abs(delta) < 1e-9:
-        return None, {"status": "success", "message": "Position matches target"}, None
+        return None, {"status": "success", "message": "No action needed: position matches target"}, None
 
     order_payload = dict(data)
     order_payload["action"] = "BUY" if delta > 0 else "SELL"

@@ -242,7 +242,17 @@ def export_historify_parquet(
 
     where_clauses: list[str] = []
     if symbols:
-        quoted_syms = ", ".join(_sql_quote(s.upper(), "symbol") for s in symbols if s and s.strip())
+        norm_syms: list[str] = []
+        for s in symbols:
+            if not s or not s.strip():
+                continue
+            cleaned_s = s.strip().upper()
+            for sfx in (".NS", ".BO"):
+                if cleaned_s.endswith(sfx):
+                    cleaned_s = cleaned_s[: -len(sfx)]
+                    break
+            norm_syms.append(cleaned_s)
+        quoted_syms = ", ".join(_sql_quote(s, "symbol") for s in norm_syms)
         if quoted_syms:
             where_clauses.append(f"UPPER(symbol) IN ({quoted_syms})")
     if exchange and exchange.strip():

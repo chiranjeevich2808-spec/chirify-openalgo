@@ -58,21 +58,70 @@ def _normalize_alpaca_asset(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _persist_symtokens_sql(rows: list[dict[str, Any]]) -> int:
+    """Persist normalized Alpaca contracts into OpenAlgo's shared SQL `symtoken` table."""
+    import sys
+
+    if not os.getenv("DATABASE_URL") and "database.symbol" not in sys.modules:
+        return 0
+    try:
+        from database import symbol as symbol_db
+
+        symbol_db.Base.metadata.create_all(bind=symbol_db.engine)
+        sess = symbol_db.db_session
+        try:
+            sess.query(symbol_db.SymToken).filter(
+                symbol_db.SymToken.exchange.in_(["US_EQUITY", "CRYPTO", "US_OPTIONS"])
+            ).delete(synchronize_session=False)
+            objs = []
+            for row in rows:
+                exch = str(row.get("exchange") or "US_EQUITY").upper()
+                inst_type = "CRYPTO" if exch == "CRYPTO" else ("OPT" if exch == "US_OPTIONS" else "EQ")
+                objs.append(
+                    symbol_db.SymToken(
+                        symbol=str(row["symbol"]).upper(),
+                        brsymbol=str(row.get("brsymbol") or row["symbol"]).upper(),
+                        name=str(row.get("name") or row["symbol"]),
+                        exchange=exch,
+                        brexchange=exch,
+                        token=str(row.get("token") or f"ALPACA_{str(row['symbol']).replace('/', '')}"),
+                        expiry=str(row.get("expiry") or ""),
+                        strike=float(row.get("strike") or 0.0),
+                        lotsize=int(row.get("lotsize") or 1),
+                        instrumenttype=inst_type,
+                        tick_size=float(row.get("tick_size") or 0.01),
+                        contract_value=float(row.get("contract_value") or 1.0),
+                    )
+                )
+            sess.bulk_save_objects(objs)
+            sess.commit()
+            return len(objs)
+        except Exception:
+            sess.rollback()
+            raise
+        finally:
+            sess.remove()
+    except Exception as exc:
+        logger.debug(f"[Alpaca] SymToken SQL persistence skipped: {exc}")
+        return 0
+
+
 def master_contract_download(
     *,
     api_key: str | None = None,
     api_secret: str | None = None,
-    paper: bool = True,
+    paper: bool | None = None,
     client: httpx.Client | None = None,
 ) -> dict[str, Any]:
-    """Download active tradable Alpaca assets (`us_equity` + `crypto`) or refresh default contracts."""
+    """Download active tradable Alpaca assets (`us_equity` + `crypto`) and sync SQL `SymToken`."""
     key = (api_key if api_key is not None else os.getenv("BROKER_API_KEY", "")).strip()
     secret = (api_secret if api_secret is not None else os.getenv("BROKER_API_SECRET", "")).strip()
+    is_paper = key.upper().startswith("PK") if paper is None else bool(paper)
     loaded: list[dict[str, Any]] = []
     source = "alpaca_default_seed"
 
     if key and secret:
-        base_url = PAPER_TRADING_BASE_URL if paper else LIVE_TRADING_BASE_URL
+        base_url = PAPER_TRADING_BASE_URL if is_paper else LIVE_TRADING_BASE_URL
         headers = build_alpaca_headers(key, secret)
         owned = client is None
         http = client or httpx.Client(timeout=20.0)
@@ -101,18 +150,53 @@ def master_contract_download(
     elif not _ASSET_CACHE:
         _ASSET_CACHE.extend(_DEFAULT_ALPACA_ASSETS)
 
+    sql_persisted_count = _persist_symtokens_sql(_ASSET_CACHE)
     return {
         "status": "success",
         "broker": "alpaca",
         "source": source,
         "count": len(_ASSET_CACHE),
+        "sql_persisted_count": sql_persisted_count,
     }
 
 
 def search_symbols(query: str, exchange: str | None = None) -> list[dict[str, Any]]:
-    """Search cached Alpaca master contracts by substring and optional exchange."""
+    """Search Alpaca contracts in SQL `SymToken` (when active) and in-memory cache."""
+    import sys
+
     q = (query or "").strip().upper()
     exch = (exchange or "").strip().upper()
+    if os.getenv("DATABASE_URL") or "database.symbol" in sys.modules:
+        try:
+            from database import symbol as symbol_db
+
+            qry = symbol_db.db_session.query(symbol_db.SymToken).filter(
+                symbol_db.SymToken.exchange.in_(["US_EQUITY", "CRYPTO", "US_OPTIONS"])
+            )
+            if exch:
+                qry = qry.filter(symbol_db.SymToken.exchange == exch)
+            rows = qry.all()
+            if rows:
+                out = []
+                for r in rows:
+                    if not q or q in r.symbol.upper() or q in (r.name or "").upper():
+                        out.append(
+                            {
+                                "symbol": r.symbol,
+                                "name": r.name or r.symbol,
+                                "exchange": r.exchange,
+                                "brsymbol": r.brsymbol,
+                                "token": r.token,
+                                "lotsize": r.lotsize or 1,
+                                "tick_size": r.tick_size or 0.01,
+                            }
+                        )
+                symbol_db.db_session.remove()
+                return out
+            symbol_db.db_session.remove()
+        except Exception:
+            pass
+
     results = []
     for row in _ASSET_CACHE:
         if exch and row["exchange"] != exch:
@@ -123,9 +207,35 @@ def search_symbols(query: str, exchange: str | None = None) -> list[dict[str, An
 
 
 def get_symbol_info(symbol: str, exchange: str | None = None) -> dict[str, Any] | None:
-    """Return exact symbol contract metadata if registered."""
+    """Return exact symbol contract metadata from SQL `SymToken` or cache."""
+    import sys
+
     target = (symbol or "").strip().upper()
     exch = (exchange or "").strip().upper()
+    if os.getenv("DATABASE_URL") or "database.symbol" in sys.modules:
+        try:
+            from database import symbol as symbol_db
+
+            qry = symbol_db.db_session.query(symbol_db.SymToken).filter(
+                symbol_db.SymToken.symbol == target
+            )
+            if exch:
+                qry = qry.filter(symbol_db.SymToken.exchange == exch)
+            r = qry.first()
+            symbol_db.db_session.remove()
+            if r is not None:
+                return {
+                    "symbol": r.symbol,
+                    "name": r.name or r.symbol,
+                    "exchange": r.exchange,
+                    "brsymbol": r.brsymbol,
+                    "token": r.token,
+                    "lotsize": r.lotsize or 1,
+                    "tick_size": r.tick_size or 0.01,
+                }
+        except Exception:
+            pass
+
     for row in _ASSET_CACHE:
         if row["symbol"] == target and (not exch or row["exchange"] == exch):
             return dict(row)

@@ -33,6 +33,7 @@ import os
 import time
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
 
 MIN_SIMULATED_TRADES = 5
@@ -178,11 +179,39 @@ def _b64url_decode(segment: str) -> bytes:
     return base64.urlsafe_b64decode(padded.encode("ascii"))
 
 
+def _kill_switch_state_path() -> Path:
+    log_dir = Path((os.getenv("LOG_DIR") or "log").strip() or "log")
+    return log_dir / "chirify_kill_switch.state"
+
+
+def persist_emergency_kill_switch(engaged: bool) -> Path:
+    """Persist DORA emergency kill-switch state across pod restarts."""
+    state_path = _kill_switch_state_path()
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    if engaged:
+        state_path.write_text("true\n", encoding="utf-8")
+    elif state_path.exists():
+        state_path.unlink(missing_ok=True)
+    return state_path
+
+
 def is_emergency_kill_switch_engaged(env: Mapping[str, str] | None = None) -> bool:
-    """Return True iff the DORA/SEBI emergency kill switch (``CHIRIFY_EMERGENCY_KILL_SWITCH``) is engaged."""
+    """Return True iff the DORA/SEBI emergency kill switch is engaged via env or persisted state."""
     source = env if env is not None else os.environ
     raw = str(source.get("CHIRIFY_EMERGENCY_KILL_SWITCH") or "").strip().lower()
-    return raw in TRUTHY_VALUES
+    if raw in TRUTHY_VALUES:
+        return True
+    if env is None:
+        if raw in {"false", "0", "no", "f", "off"}:
+            # Persisted file wins only if operator toggled kill-switch on via internal_ops (which sets both env & file)
+            pass
+        try:
+            state_path = _kill_switch_state_path()
+            if state_path.is_file() and state_path.read_text(encoding="utf-8").strip().lower() in TRUTHY_VALUES:
+                return True
+        except OSError:
+            pass
+    return False
 
 
 def is_live_gate_enforced(env: Mapping[str, str] | None = None) -> bool:

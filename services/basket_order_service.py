@@ -391,39 +391,59 @@ def process_basket_order_with_auth(
 
     total_orders = len(sorted_orders)
 
-    # Prepare all orders with auth fields (BUY first, then SELL)
+    # Prepare all orders with auth fields
     orders_with_auth = [
         {**order, "apikey": api_key, "strategy": basket_data["strategy"]}
         for order in sorted_orders
     ]
 
-    # Place orders concurrently in batches of 10 with 1s delay between batches
-    BATCH_SIZE = 10
-    results = []
+    # Enforce sequential SELL-before-BUY phases when sell_first priority or preserve_order is requested
+    # so SELL proceeds release margin before BUY orders are transmitted. Keep BATCH_SIZE <= 8 (<10 OPS).
+    BATCH_SIZE = 8
+    results: list[dict[str, Any]] = []
 
-    for batch_start in range(0, total_orders, BATCH_SIZE):
-        if batch_start > 0:
-            time.sleep(1.0)  # Rate limit delay between batches
+    def _run_batch_group(group: list[dict[str, Any]], offset_base: int) -> None:
+        for batch_start in range(0, len(group), BATCH_SIZE):
+            if batch_start > 0 or results:
+                time.sleep(1.0)
+            batch = group[batch_start : batch_start + BATCH_SIZE]
+            with ThreadPoolExecutor(max_workers=len(batch)) as executor:
+                future_to_order = {
+                    executor.submit(
+                        place_single_order,
+                        order_data,
+                        broker_module,
+                        auth_token,
+                        total_orders,
+                        offset_base + batch_start + idx,
+                    ): order_data
+                    for idx, order_data in enumerate(batch)
+                }
+                for future in as_completed(future_to_order):
+                    result = future.result()
+                    if result:
+                        results.append(result)
 
-        batch = orders_with_auth[batch_start : batch_start + BATCH_SIZE]
-
-        with ThreadPoolExecutor(max_workers=len(batch)) as executor:
-            future_to_order = {
-                executor.submit(
-                    place_single_order, order_data, broker_module, auth_token, total_orders, batch_start + idx
-                ): order_data
-                for idx, order_data in enumerate(batch)
-            }
-
-            for future in as_completed(future_to_order):
-                result = future.result()
-                if result:
-                    results.append(result)
-
-    # Log the basket order results
-    response_data = {"status": "success", "results": results}
+    if order_priority == "sell_first" or preserve_order:
+        sell_phase = [o for o in orders_with_auth if str(o.get("action") or "").upper() == "SELL"]
+        other_phase = [o for o in orders_with_auth if str(o.get("action") or "").upper() != "SELL"]
+        if sell_phase:
+            _run_batch_group(sell_phase, 0)
+        if other_phase:
+            _run_batch_group(other_phase, len(sell_phase))
+    else:
+        _run_batch_group(orders_with_auth, 0)
 
     successful_orders = sum(1 for r in results if r.get("status") == "success")
+    all_failed = len(results) > 0 and successful_orders == 0
+    response_data = {
+        "status": "error" if all_failed else "success",
+        "results": results,
+    }
+    if all_failed:
+        response_data["message"] = "All basket order legs failed execution."
+        response_data["code"] = "basket_all_legs_failed"
+
     bus.publish(BasketCompletedEvent(
         mode="live",
         api_type="basketorder",
@@ -436,6 +456,8 @@ def process_basket_order_with_auth(
         api_key=original_data.get("apikey", ""),
     ))
 
+    if all_failed:
+        return False, response_data, 400
     return True, response_data, 200
 
 

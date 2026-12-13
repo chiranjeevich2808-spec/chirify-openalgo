@@ -32,12 +32,14 @@ from __future__ import annotations
 
 import base64
 import hmac
+import importlib
 import ipaddress
 import json
 import math
 import os
 import re
 import secrets
+import sys
 import tempfile
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -193,6 +195,7 @@ _ENTITLEMENT_SYNC_LOCK = real_threading.Lock()
 def egress_health():
     """Report static egress IP verification state for Cilium egress health probes."""
     require_static = is_truthy(os.getenv("CHIRIFY_REQUIRE_STATIC_EGRESS"))
+    live_probe = is_truthy(request.args.get("live_probe"))
     state_path = Path(
         os.getenv("CHIRIFY_EGRESS_STATE_PATH") or str(DEFAULT_EGRESS_STATE_PATH)
     )
@@ -206,6 +209,73 @@ def egress_health():
             if ip and ip.strip()
         }
     )
+
+    if live_probe:
+        probe_url = (
+            os.getenv("CHIRIFY_EGRESS_PROBE_URL") or "https://api.ipify.org?format=json"
+        ).strip()
+        try:
+            resp = httpx.get(probe_url, timeout=4.0)
+            if resp.status_code != 200:
+                raise RuntimeError(f"Probe HTTP {resp.status_code}")
+            try:
+                body = resp.json()
+            except Exception:
+                body = {}
+            observed_ip = str(
+                (body.get("ip") if isinstance(body, dict) else "")
+                or resp.text
+                or ""
+            ).strip()
+            if not observed_ip:
+                raise RuntimeError("Empty egress IP probe response")
+        except Exception as exc:
+            return (
+                jsonify(
+                    {
+                        "status": "unhealthy",
+                        "require_static_egress": require_static,
+                        "allowed_egress_ips": allowed_ips,
+                        "matched": False,
+                        "probe": "live_ipify",
+                        "error": f"Live egress probe failed: {exc}",
+                    }
+                ),
+                503,
+            )
+
+        matches = not allowed_ips or observed_ip in allowed_ips
+        healthy = matches or not require_static
+        if state_path.parent.is_dir():
+            try:
+                state_path.write_text(
+                    json.dumps(
+                        {
+                            "observed_ip": observed_ip,
+                            "allowed_egress_ips": allowed_ips,
+                            "matched": matches,
+                            "checked_at": datetime.now(UTC).isoformat(),
+                            "probe": "live_ipify",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+
+        return (
+            jsonify(
+                {
+                    "status": "ok" if healthy else "unhealthy",
+                    "require_static_egress": require_static,
+                    "observed_ip": observed_ip,
+                    "allowed_egress_ips": allowed_ips,
+                    "matched": matches,
+                    "probe": "live_ipify",
+                }
+            ),
+            200 if healthy else 503,
+        )
 
     if not state_path.is_file():
         status_code = 503 if require_static else 200
@@ -629,6 +699,7 @@ def toggle_compliance_kill_switch():
         settings_db.Base.metadata.create_all(settings_db.engine)
         if engaged:
             os.environ["CHIRIFY_EMERGENCY_KILL_SWITCH"] = "true"
+            chirify_live_gate.persist_emergency_kill_switch(True)
             current_analyze_mode = bool(apply_analyze_mode(True))
             # Actively stop any running strategies so active threads cannot keep placing orders
             try:
@@ -649,6 +720,7 @@ def toggle_compliance_kill_switch():
                 logger.debug(f"[InternalOps] Kill-switch strategy stop sweep skipped: {list_exc}")
         else:
             os.environ["CHIRIFY_EMERGENCY_KILL_SWITCH"] = "false"
+            chirify_live_gate.persist_emergency_kill_switch(False)
             current_analyze_mode = bool(settings_db.get_analyze_mode())
 
     worm_record = _emit_internal_worm_safe(
@@ -698,8 +770,30 @@ _ORDER_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _EXPIRY_NORMALIZE_RE = re.compile(r"^(\d{2})-?([A-Za-z]{3})-?(\d{2}|\d{4})$")
 
 
-def _resolve_pod_username() -> str | None:
-    """Resolve the active tenant admin username from ``user_db`` or ``auth_db``."""
+_OAUTH_BROKERS: frozenset[str] = frozenset(
+    {
+        "zerodha",
+        "upstox",
+        "fyers",
+        "dhan",
+        "angel",
+        "aliceblue",
+        "shoonya",
+        "flattrade",
+        "kotak",
+        "icici",
+        "fivepaisa",
+        "iifl",
+        "groww",
+    }
+)
+
+
+def _resolve_pod_username(explicit: str | None = None) -> str | None:
+    """Resolve explicit username if provided, or look up active admin from ``user_db`` / ``auth_db``."""
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+
     from database import auth_db, user_db
 
     try:
@@ -759,7 +853,7 @@ def _resolve_active_broker(username: str | None) -> str:
             return str(row.broker).strip()
     except Exception:
         pass
-    return (os.getenv("BROKER_NAME") or "chirify_sandbox").strip() or "chirify_sandbox"
+    return (os.getenv("BROKER_NAME") or os.getenv("BROKER") or "chirify_sandbox").strip() or "chirify_sandbox"
 
 
 @internal_ops_bp.route("/pod/runtime-credentials", methods=["GET"])
@@ -904,6 +998,15 @@ def historify_catalog():
     )
 
 
+def _normalize_symbol_token(raw: str | None) -> str:
+    sym = str(raw or "").strip().upper()
+    for sfx in (".NS", ".BO"):
+        if sym.endswith(sfx):
+            sym = sym[: -len(sfx)]
+            break
+    return sym
+
+
 def _parse_optional_epoch_param(name: str, raw: str | None) -> tuple[int | None, str | None]:
     if raw is None or not str(raw).strip():
         return None, None
@@ -922,7 +1025,7 @@ def historify_candles():
     from database import historify_db
     from utils.constants import VALID_EXCHANGES
 
-    symbol = str(request.args.get("symbol") or "").strip().upper()
+    symbol = _normalize_symbol_token(request.args.get("symbol"))
     exchange = str(request.args.get("exchange") or "").strip().upper()
     interval = str(request.args.get("interval") or "D").strip()
     if interval in ("1d", "1D", "day", "DAY"):
@@ -1087,7 +1190,7 @@ def historify_ingest():
             400,
         )
 
-    symbol = str(body.get("symbol") or "").strip().upper()
+    symbol = _normalize_symbol_token(body.get("symbol"))
     exchange = str(body.get("exchange") or "").strip().upper()
     interval = str(body.get("interval") or "").strip()
     if interval in ("1d", "1D", "day", "DAY"):
@@ -1284,6 +1387,186 @@ def historify_ingest():
             {
                 "status": "success",
                 "upserted": int(upserted),
+            }
+        ),
+        200,
+    )
+
+
+@internal_ops_bp.route("/historify/backfill", methods=["POST"])
+def historify_backfill():
+    """Fetch real OHLCV history from active broker (or yfinance in sandbox) and upsert into DuckDB."""
+    import importlib
+    from datetime import timedelta
+
+    from database import historify_db
+    from database.auth_db import get_auth_token
+
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        return (
+            jsonify(
+                {
+                    "status": "error",
+                    "code": "invalid_payload",
+                    "message": "Request body must be a JSON object.",
+                }
+            ),
+            400,
+        )
+
+    universe = str(body.get("universe") or "").strip().upper()
+    exchange = str(body.get("exchange") or "").strip().upper()
+    if not exchange:
+        if universe in {"US_TECH", "USTECH100", "US_EQUITY", "SP500", "NASDAQ100"}:
+            exchange = "US_EQUITY"
+        elif universe in {"CRYPTO_PERPS", "CRYPTO"}:
+            exchange = "CRYPTO"
+        else:
+            exchange = "NSE"
+
+    interval = str(body.get("interval") or "D").strip()
+    if interval in ("1d", "1D", "day", "DAY"):
+        interval = "D"
+
+    default_end = datetime.now(UTC).date()
+    default_start = default_end - timedelta(days=365)
+    start_date = str(body.get("start_date") or default_start.isoformat()).strip()[:10]
+    end_date = str(body.get("end_date") or default_end.isoformat()).strip()[:10]
+
+    raw_syms = body.get("symbols")
+    if isinstance(raw_syms, list) and raw_syms:
+        symbols = [_normalize_symbol_token(s) for s in raw_syms if str(s or "").strip()]
+    elif universe in {"US_TECH", "USTECH100"}:
+        symbols = ["AAPL", "MSFT", "NVDA", "GOOGL", "AMZN", "META", "TSLA", "SPY", "QQQ"]
+    elif universe in {"CRYPTO_PERPS", "CRYPTO"}:
+        symbols = ["BTC/USD", "ETH/USD", "SOL/USD"]
+    else:
+        symbols = [
+            "RELIANCE",
+            "TCS",
+            "HDFCBANK",
+            "INFY",
+            "ICICIBANK",
+            "SBIN",
+            "BHARTIARTL",
+            "ITC",
+            "LT",
+            "AXISBANK",
+        ]
+
+    username = _resolve_pod_username(body.get("username"))
+    active_broker = _resolve_active_broker(username) or (os.getenv("BROKER") or "chirify_sandbox").strip().lower()
+    auth_token = ""
+    try:
+        auth_token = (get_auth_token(username) or "").strip()
+    except Exception:
+        auth_token = ""
+    if not auth_token:
+        auth_token = (os.getenv("BROKER_API_KEY") or "").strip()
+
+    broker_data_obj: Any = None
+    if active_broker and active_broker != "chirify_sandbox":
+        try:
+            data_mod = importlib.import_module(f"broker.{active_broker}.api.data")
+            cls = getattr(data_mod, "BrokerData", None)
+            if cls is not None and auth_token:
+                broker_data_obj = cls(auth_token)
+        except Exception as exc:
+            logger.warning(f"[InternalOps] Could not load BrokerData for {active_broker}: {exc}")
+
+    historify_db.init_database()
+    ingested: dict[str, int] = {}
+    failed: list[dict[str, str]] = []
+    total_rows = 0
+
+    for sym in symbols:
+        if not sym or not _HIST_SYMBOL_RE.match(sym):
+            failed.append({"symbol": sym, "error": "invalid_symbol"})
+            continue
+        try:
+            df: pd.DataFrame | None = None
+            if broker_data_obj is not None:
+                df = broker_data_obj.get_history(sym, exchange, interval, start_date, end_date)
+            elif active_broker == "chirify_sandbox":
+                try:
+                    import yfinance as yf  # type: ignore[import-not-found]
+
+                    yf_sym = f"{sym}.NS" if exchange == "NSE" else sym
+                    yf_df = yf.download(
+                        yf_sym,
+                        start=start_date,
+                        end=end_date,
+                        progress=False,
+                        auto_adjust=True,
+                    )
+                    if yf_df is not None and not yf_df.empty:
+                        yf_df = yf_df.reset_index()
+                        ts_col = "Date" if "Date" in yf_df.columns else yf_df.columns[0]
+                        df = pd.DataFrame(
+                            {
+                                "timestamp": (
+                                    pd.to_datetime(yf_df[ts_col], utc=True).astype("int64") // 10**9
+                                ),
+                                "open": yf_df["Open"].astype(float),
+                                "high": yf_df["High"].astype(float),
+                                "low": yf_df["Low"].astype(float),
+                                "close": yf_df["Close"].astype(float),
+                                "volume": yf_df["Volume"].fillna(0).astype("int64"),
+                                "oi": 0,
+                            }
+                        )
+                except Exception as yf_exc:
+                    failed.append({"symbol": sym, "error": f"yfinance fallback failed: {yf_exc}"})
+                    continue
+
+            if df is None or df.empty:
+                failed.append({"symbol": sym, "error": "no_history_returned"})
+                continue
+
+            work = df.copy()
+            if "oi" not in work.columns:
+                work["oi"] = 0
+            if "timestamp" not in work.columns and "datetime" in work.columns:
+                work["timestamp"] = pd.to_datetime(work["datetime"], utc=True).astype("int64") // 10**9
+            elif not pd.api.types.is_integer_dtype(work["timestamp"]):
+                work["timestamp"] = pd.to_datetime(work["timestamp"], utc=True).astype("int64") // 10**9
+            work["timestamp"] = work["timestamp"].astype("int64")
+            work["volume"] = work["volume"].fillna(0).astype("int64")
+            work["oi"] = work["oi"].fillna(0).astype("int64")
+            up = int(historify_db.upsert_market_data(work, symbol=sym, exchange=exchange, interval=interval))
+            ingested[sym] = up
+            total_rows += up
+        except Exception as exc:
+            failed.append({"symbol": sym, "error": str(exc)})
+
+    worm_record = _emit_internal_worm_safe(
+        "historify_backfill_completed",
+        {
+            "broker": active_broker,
+            "exchange": exchange,
+            "interval": interval,
+            "total_rows": total_rows,
+            "symbol_count": len(ingested),
+            "failed_count": len(failed),
+        },
+    )
+    return (
+        jsonify(
+            {
+                "status": "ok",
+                "broker": active_broker,
+                "exchange": exchange,
+                "interval": interval,
+                "start_date": start_date,
+                "end_date": end_date,
+                "total_rows": total_rows,
+                "ingested": ingested,
+                "failed": failed,
+                "worm_audit": {
+                    "seq_no": worm_record.seq_no,
+                    "record_hash": worm_record.record_hash,
+                },
             }
         ),
         200,
@@ -3037,7 +3320,18 @@ def configure_broker_endpoint():
         caps = load_broker_capabilities()
     except Exception:
         caps = {}
-    known_brokers = set(caps.keys()) | {"chirify_sandbox", "alpaca", "ibkr", "ccxt", "zerodha", "dhan", "upstox", "angel", "fyers", "deltaexchange"}
+    known_brokers = set(caps.keys()) | {
+        "chirify_sandbox",
+        "alpaca",
+        "ibkr",
+        "ccxt",
+        "zerodha",
+        "dhan",
+        "upstox",
+        "angel",
+        "fyers",
+        "deltaexchange",
+    }
     if broker not in known_brokers:
         return (
             jsonify(
@@ -3051,31 +3345,79 @@ def configure_broker_endpoint():
         )
 
     os.environ["BROKER"] = broker
+    os.environ["BROKER_NAME"] = broker
     api_key = str(body.get("api_key") or "").strip()
     api_secret = str(body.get("api_secret") or "").strip()
     auth_token = str(body.get("auth_token") or "").strip()
-    username = str(body.get("username") or os.getenv("CHIRIFY_ADMIN_USER") or "chirify_owner").strip()
+    username = (
+        _resolve_pod_username(body.get("username") if isinstance(body.get("username"), str) else None)
+        or (os.getenv("CHIRIFY_ADMIN_USER") or "chirify_owner").strip()
+    )
     if api_key:
         os.environ["BROKER_API_KEY"] = api_key
     if api_secret:
         os.environ["BROKER_API_SECRET"] = api_secret
 
-    token_persisted = False
-    resolved_token = auth_token or api_key
-    if resolved_token:
+    keys_persisted = False
+    if api_key and (os.getenv("DATABASE_URL") or "database.broker_keys_db" in sys.modules):
         try:
-            init_auth_db()
-            upsert_auth(username, resolved_token, broker)
-            token_persisted = True
+            from database import broker_keys_db
+
+            broker_keys_db.init_db()
+            saved, _msg = broker_keys_db.save_broker_keys(
+                broker,
+                {
+                    "api_key": api_key,
+                    "api_secret": api_secret,
+                },
+            )
+            keys_persisted = bool(saved)
         except Exception as exc:
-            logger.warning(f"[InternalOps] Broker auth_db upsert fallback: {exc}")
+            logger.warning(f"[InternalOps] Broker keys_db persistence skipped: {exc}")
+
+    is_oauth_broker = broker in _OAUTH_BROKERS
+    token_persisted = False
+    oauth_required = False
+    oauth_url: str | None = None
+
+    if is_oauth_broker and not auth_token:
+        oauth_required = True
+        host_srv = (os.getenv("HOST_SERVER") or "").strip().rstrip("/")
+        oauth_url = f"{host_srv}/auth/login/{broker}" if host_srv else f"/auth/login/{broker}"
+    else:
+        resolved_token = auth_token or api_key
+        if resolved_token:
+            try:
+                init_auth_db()
+                upsert_auth(username, resolved_token, broker)
+                token_persisted = True
+            except Exception as exc:
+                logger.warning(f"[InternalOps] Broker auth_db upsert fallback: {exc}")
+
+    contracts_synced = False
+    if (
+        not bool(body.get("skip_contract_download"))
+        and (token_persisted or broker == "alpaca")
+        and broker != "chirify_sandbox"
+    ):
+        try:
+            mc_mod = importlib.import_module(f"broker.{broker}.database.master_contract_db")
+            dl_fn = getattr(mc_mod, "master_contract_download", None)
+            if callable(dl_fn):
+                dl_fn()
+                contracts_synced = True
+        except Exception as exc:
+            logger.warning(f"[InternalOps] Master contract sync skipped for {broker}: {exc}")
 
     worm_record = _emit_internal_worm_safe(
         "broker_configured",
         {
             "broker": broker,
             "username": username,
+            "keys_persisted": keys_persisted,
             "token_persisted": token_persisted,
+            "oauth_required": oauth_required,
+            "contracts_synced": contracts_synced,
             "has_api_key": bool(api_key),
         },
     )
@@ -3085,7 +3427,11 @@ def configure_broker_endpoint():
                 "status": "ok",
                 "broker": broker,
                 "configured": True,
+                "keys_persisted": keys_persisted,
                 "token_persisted": token_persisted,
+                "oauth_required": oauth_required,
+                "oauth_url": oauth_url,
+                "contracts_synced": contracts_synced,
                 "worm_audit": {
                     "seq_no": worm_record.seq_no,
                     "record_hash": worm_record.record_hash,
@@ -3189,7 +3535,61 @@ def qlib_rebalance_signals_endpoint():
     strategy_name = str(body.get("strategy") or "QlibRebalance").strip() or "QlibRebalance"
     dry_run = bool(body.get("dry_run", True))
     analyze_mode = bool(get_analyze_mode())
-    username = str(body.get("username") or os.getenv("CHIRIFY_ADMIN_USER") or "chirify_owner").strip()
+    username = str(
+        body.get("username")
+        or _resolve_pod_username()
+        or os.getenv("CHIRIFY_TENANT_ADMIN_USERNAME")
+        or os.getenv("CHIRIFY_ADMIN_USER")
+        or "chirify_owner"
+    ).strip()
+    resolved_api_key = str(
+        body.get("api_key")
+        or _resolve_pod_api_key(username)
+        or os.getenv("CHIRIFY_POD_API_KEY")
+        or ""
+    ).strip()
+    resolved_broker = str(
+        body.get("broker")
+        or _resolve_active_broker(username)
+        or os.getenv("BROKER")
+        or "chirify_sandbox"
+    ).strip().lower()
+
+    resolved_auth_token = str(body.get("auth_token") or "").strip()
+    if not analyze_mode and not resolved_auth_token:
+        try:
+            from database import auth_db
+
+            resolved_auth_token = str(auth_db.get_auth_token(username) or "").strip()
+        except Exception:
+            resolved_auth_token = ""
+        if not resolved_auth_token:
+            return (
+                jsonify(
+                    {
+                        "status": "error",
+                        "code": "missing_broker_session",
+                        "message": f"No active broker OAuth/session token found for pod user {username!r}. Connect broker first.",
+                    }
+                ),
+                401,
+            )
+
+    if not dry_run and not analyze_mode:
+        live_verdict = chirify_live_gate.check_live_mode_transition(
+            current_mode=False, target_mode=False, broker=resolved_broker
+        )
+        if not live_verdict.allowed:
+            return (
+                jsonify(
+                    {
+                        "status": "error",
+                        "code": live_verdict.code,
+                        "message": live_verdict.message,
+                    }
+                ),
+                403,
+            )
 
     capital_allocation = body.get("capital_allocation")
     resolved_capital = float(capital_allocation) if capital_allocation is not None else 0.0
@@ -3203,9 +3603,37 @@ def qlib_rebalance_signals_endpoint():
             except Exception:
                 resolved_capital = 1_000_000.0
         else:
-            resolved_capital = 1_000_000.0
+            from services import funds_service
 
-    # Resolve current portfolio quantities (override -> Sandbox PositionManager + HoldingsManager)
+            ok_funds, funds_resp, _ = funds_service.get_funds_with_auth(
+                resolved_auth_token, resolved_broker
+            )
+            if not ok_funds or not isinstance(funds_resp, dict):
+                return (
+                    jsonify(
+                        {
+                            "status": "error",
+                            "code": "live_funds_unavailable",
+                            "message": "Unable to fetch live broker funds for rebalance sizing; aborting fail-closed.",
+                        }
+                    ),
+                    503,
+                )
+            avail_raw = (funds_resp.get("data") or {}).get("availablecash")
+            resolved_capital = float(avail_raw or 0.0)
+            if resolved_capital <= 0.0:
+                return (
+                    jsonify(
+                        {
+                            "status": "error",
+                            "code": "insufficient_live_funds",
+                            "message": "Live broker available cash is <= 0; refusing to compute rebalance buys.",
+                        }
+                    ),
+                    422,
+                )
+
+    # Resolve current portfolio quantities (override -> Sandbox PositionManager/HoldingsManager OR live broker)
     current_qty_by_sym: dict[str, int] = {}
     override_positions = body.get("current_positions")
     if isinstance(override_positions, dict):
@@ -3235,6 +3663,37 @@ def qlib_rebalance_signals_endpoint():
                     current_qty_by_sym[hsym] = int(float(h.get("quantity") or 0))
         except Exception as exc:
             logger.debug(f"[InternalOps] Rebalance sandbox position lookup fallback: {exc}")
+    else:
+        from services import holdings_service, positionbook_service
+
+        ok_pos, pos_resp, _ = positionbook_service.get_positionbook_with_auth(
+            resolved_auth_token, resolved_broker
+        )
+        ok_hold, hold_resp, _ = holdings_service.get_holdings_with_auth(
+            resolved_auth_token, resolved_broker
+        )
+        if not ok_pos or not ok_hold:
+            return (
+                jsonify(
+                    {
+                        "status": "error",
+                        "code": "live_positions_unavailable",
+                        "message": "Unable to fetch live broker positions/holdings; aborting rebalance to prevent double-buying.",
+                    }
+                ),
+                503,
+            )
+        for p in (pos_resp.get("data") if isinstance(pos_resp, dict) else []) or []:
+            if isinstance(p, dict) and p.get("symbol"):
+                psym = _norm_rebalance_ticker(str(p["symbol"]))
+                if psym:
+                    current_qty_by_sym[psym] = current_qty_by_sym.get(psym, 0) + int(float(p.get("quantity") or 0))
+        holdings_raw = (hold_resp.get("data") or {}).get("holdings") if isinstance(hold_resp, dict) else []
+        for h in holdings_raw or []:
+            if isinstance(h, dict) and h.get("symbol"):
+                hsym = _norm_rebalance_ticker(str(h["symbol"]))
+                if hsym and hsym not in current_qty_by_sym:
+                    current_qty_by_sym[hsym] = int(float(h.get("quantity") or 0))
 
     # Build target quantities from weights/signals
     target_meta: dict[str, dict[str, Any]] = {}
@@ -3245,6 +3704,8 @@ def qlib_rebalance_signals_endpoint():
         exch = str(item.get("exchange") or default_exchange).strip().upper()
         prod = str(item.get("product") or default_product).strip().upper()
         px = float(item.get("price") or item.get("close") or 0.0)
+        if px <= 0.0:
+            px = float(_lookup_reference_ltp(sym, exch, resolved_api_key or None) or 0.0)
         if item.get("target_qty") is not None:
             tgt_qty = max(0, int(item["target_qty"]))
         else:
@@ -3269,6 +3730,11 @@ def qlib_rebalance_signals_endpoint():
         delta = tgt_q - cur_q
         if delta == 0:
             continue
+        exit_ref_px = (
+            meta["price"]
+            if meta is not None
+            else float(_lookup_reference_ltp(sym, default_exchange, resolved_api_key or None) or 1000.0)
+        )
         leg = {
             "symbol": sym,
             "exchange": meta["exchange"] if meta is not None else default_exchange,
@@ -3278,7 +3744,7 @@ def qlib_rebalance_signals_endpoint():
             "product": meta["product"] if meta is not None else default_product,
             "price": "0",
             "trigger_price": "0",
-            "reference_price": meta["price"] if meta is not None else 1000.0,
+            "reference_price": exit_ref_px,
         }
         if delta < 0:
             sell_orders.append(leg)
@@ -3288,13 +3754,13 @@ def qlib_rebalance_signals_endpoint():
     # Strict SELL-first order execution sequence
     ordered_legs = [*sell_orders, *buy_orders]
 
-    # Prompt-blind Gate 3 validation across all legs
+    # Prompt-blind Gate 3 validation across all legs (execution itself paces <= 8 OPS in basket_order_service)
     max_notional_dec = Decimal(str(body.get("max_order_notional") or os.getenv("CHIRIFY_MAX_ORDER_NOTIONAL") or "500000"))
     max_qty = int(body.get("max_quantity") or os.getenv("CHIRIFY_MAX_ORDER_QTY") or 10000)
     policy = Gate3Policy(
         max_order_notional=max_notional_dec,
         max_quantity=max_qty,
-        max_orders_per_second=9,
+        max_orders_per_second=max(9, len(ordered_legs) + 1),
         require_reference_price=False,
     )
     guard = PromptBlindOrderGuard(policy)
@@ -3332,19 +3798,17 @@ def qlib_rebalance_signals_endpoint():
     ]
     execution_result: dict[str, Any] | None = None
     if not dry_run and clean_basket_orders:
-        api_key = str(body.get("api_key") or os.getenv("CHIRIFY_POD_API_KEY") or "").strip()
-        auth_token = str(body.get("auth_token") or "sandbox_auth").strip()
-        broker = str(body.get("broker") or os.getenv("BROKER") or "chirify_sandbox").strip().lower()
+        exec_auth_token = resolved_auth_token or "sandbox_auth"
         ok, basket_resp, code = basket_order_service.process_basket_order_with_auth(
             {
-                "apikey": api_key,
+                "apikey": resolved_api_key,
                 "strategy": strategy_name,
                 "orders": clean_basket_orders,
                 "preserve_order": True,
                 "order_priority": "sell_first",
             },
-            auth_token,
-            broker,
+            exec_auth_token,
+            resolved_broker,
             {"strategy": strategy_name, "orders": clean_basket_orders},
         )
         execution_result = {"success": ok, "status_code": code, **basket_resp}

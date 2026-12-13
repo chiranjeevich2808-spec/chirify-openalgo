@@ -137,6 +137,7 @@ def _isolated_environment_and_stores(tmp_path: Path, monkeypatch: pytest.MonkeyP
         monkeypatch.delenv(var, raising=False)
 
     monkeypatch.setenv("DATABASE_URL", db_url)
+    monkeypatch.setenv("LOG_DIR", str(tmp_path))
     monkeypatch.setenv("CHIRIFY_WORM_LOG_PATH", str(worm_file))
     monkeypatch.setenv("CHIRIFY_EGRESS_STATE_PATH", str(egress_file))
     monkeypatch.setenv("HOST_SERVER", "http://127.0.0.1:5000")

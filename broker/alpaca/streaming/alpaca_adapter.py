@@ -26,6 +26,7 @@ class AlpacaWebSocketAdapter(BaseBrokerWebSocketAdapter):
         self.connected = False
         self.bridge: AlpacaWebSocketBridge | None = None
         self._feed = "iex"
+        self._connect_upstream = False
 
     def initialize(
         self,
@@ -36,9 +37,14 @@ class AlpacaWebSocketAdapter(BaseBrokerWebSocketAdapter):
         self.broker_name = broker_name or "alpaca"
         self.user_id = user_id
         data = auth_data or {}
-        api_key = str(data.get("api_key") or data.get("BROKER_API_KEY") or "paper_key")
-        api_secret = str(data.get("api_secret") or data.get("BROKER_API_SECRET") or "paper_secret")
+        api_key = str(
+            data.get("api_key") or data.get("auth_token") or data.get("BROKER_API_KEY") or "paper_key"
+        )
+        api_secret = str(
+            data.get("api_secret") or data.get("BROKER_API_SECRET") or "paper_secret"
+        )
         self._feed = str(data.get("feed") or "iex")
+        self._connect_upstream = bool(data.get("connect_upstream", False))
         self.bridge = AlpacaWebSocketBridge(
             api_key=api_key,
             api_secret=api_secret,
@@ -48,10 +54,13 @@ class AlpacaWebSocketAdapter(BaseBrokerWebSocketAdapter):
         )
         return self._create_success_response("Alpaca WebSocket adapter initialized")
 
-    def connect(self) -> dict[str, Any]:
+    def connect(self, *, start_upstream: bool | None = None) -> dict[str, Any]:
         self.connected = True
         if self.bridge is not None:
             self.bridge.connect_zmq()
+            should_start = self._connect_upstream if start_upstream is None else start_upstream
+            if should_start:
+                self.bridge.start_stream()
         return self._create_success_response("Connected to Alpaca WebSocket stream bridge")
 
     def disconnect(self) -> dict[str, Any]:
@@ -72,7 +81,7 @@ class AlpacaWebSocketAdapter(BaseBrokerWebSocketAdapter):
     ) -> dict[str, Any]:
         sub_key = (str(symbol).upper(), str(exchange).upper())
         if self.bridge is not None:
-            self.bridge.subscribe([symbol])
+            self.bridge.subscribe(symbol, exchange=exchange)
         self.subscriptions[sub_key] = {
             "symbol": sub_key[0],
             "exchange": sub_key[1],
@@ -91,7 +100,7 @@ class AlpacaWebSocketAdapter(BaseBrokerWebSocketAdapter):
     ) -> dict[str, Any]:
         sub_key = (str(symbol).upper(), str(exchange).upper())
         if self.bridge is not None:
-            self.bridge.unsubscribe([symbol])
+            self.bridge.unsubscribe(symbol)
         self.subscriptions.pop(sub_key, None)
         return self._create_success_response(f"Unsubscribed {sub_key[0]}:{sub_key[1]}")
 

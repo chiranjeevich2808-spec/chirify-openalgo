@@ -239,7 +239,7 @@ BROKER_API_SECRET_MARKET = '${BROKER_API_SECRET_MARKET:-}'
 REDIRECT_URL = '${REDIRECT_URL}'
 
 # Valid Brokers Configuration
-VALID_BROKERS = '${VALID_BROKERS:-fivepaisa,fivepaisaxts,aliceblue,angel,arrow,compositedge,definedge,deltaexchange,dhan,dhan_sandbox,firstock,flattrade,fyers,groww,hdfcsecurities,hdfcsky,ibulls,iifl,iiflcapital,indmoney,jainamxts,kotak,motilal,mstock,nubra,nuvama,paytm,pocketful,rmoney,rupeezy,sahi,samco,shoonya,tradejini,tradesmart,upstox,wisdom,zebu,zerodha}'
+VALID_BROKERS = '${VALID_BROKERS:-alpaca,fivepaisa,fivepaisaxts,aliceblue,angel,arrow,compositedge,definedge,deltaexchange,dhan,dhan_sandbox,firstock,flattrade,fyers,groww,hdfcsecurities,hdfcsky,ibulls,iifl,iiflcapital,indmoney,jainamxts,kotak,motilal,mstock,nubra,nuvama,paytm,pocketful,rmoney,rupeezy,sahi,samco,shoonya,tradejini,tradesmart,upstox,wisdom,zebu,zerodha}'
 
 # Security Configuration
 APP_KEY = '${APP_KEY}'
@@ -541,10 +541,16 @@ esac
 # ============================================
 # WEBSOCKET PROXY SERVER
 # ============================================
-echo "[OpenAlgo] Starting WebSocket proxy server on port 8765..."
-/app/.venv/bin/python -m websocket_proxy.server &
-WEBSOCKET_PID=$!
-echo "[OpenAlgo] WebSocket proxy server started with PID $WEBSOCKET_PID"
+WS_MODE=$(printf '%s' "${WEBSOCKET_PROXY_MODE:-thread}" | tr '[:upper:]' '[:lower:]')
+if [ "$WS_MODE" != "thread" ]; then
+    echo "[OpenAlgo] Starting standalone WebSocket proxy server on port 8765..."
+    /app/.venv/bin/python -m websocket_proxy.server &
+    WEBSOCKET_PID=$!
+    echo "[OpenAlgo] WebSocket proxy server started with PID $WEBSOCKET_PID"
+else
+    echo "[OpenAlgo] WEBSOCKET_PROXY_MODE=thread -> skipping duplicate standalone websocket_proxy process."
+    WEBSOCKET_PID=""
+fi
 
 # ============================================
 # CLEANUP HANDLER
