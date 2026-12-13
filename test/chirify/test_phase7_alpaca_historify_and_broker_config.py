@@ -326,7 +326,7 @@ def test_broker_configure_oauth_vs_direct_and_historify_backfill(
     assert r_zerodha.status_code == 200, r_zerodha.text
     z_data = r_zerodha.get_json()
     assert z_data["oauth_required"] is True
-    assert z_data["oauth_url"] == "https://pod1.pods.chirify.io/auth/login/zerodha"
+    assert z_data["oauth_url"] == "https://pod1.pods.chirify.io/broker?broker=zerodha"
     assert z_data["token_persisted"] is False
     assert z_data["keys_persisted"] is True
     assert saved_auth == []

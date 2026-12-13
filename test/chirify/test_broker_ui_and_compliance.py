@@ -1098,3 +1098,36 @@ def test_prr_iteration2_head_probes_and_cross_plane_contract_aliases(
     assert failover_evts and failover_evts[-1]["payload"]["old_egress_ip"] == "52.66.10.11"
     assert failover_evts[-1]["payload"]["new_egress_ip"] == "52.66.20.11"
 
+
+def test_sprint_p3_metrics_exports_all_five_prometheus_slo_families(
+    _isolated_environment_and_stores: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Sprint P3: Verify /metrics exports all 5 Prometheus SLO metric families referenced by prometheus-slo-rules.yaml."""
+    monkeypatch.setenv("CHIRIFY_MANAGED_POD", "true")
+    monkeypatch.setenv("CHIRIFY_TENANT_ID", "ten_p3_metrics")
+    monkeypatch.setenv("ZMQ_HOST", "127.0.0.1")
+
+    app = _build_app(csrf_enabled=True)
+    db_event = threading.Event()
+    db_event.set()
+    app.db_ready = db_event
+    client = app.test_client()
+
+    resp = client.get("/metrics")
+    assert resp.status_code == 200
+    body = resp.get_data(as_text=True)
+    for metric_name in (
+        "chirify_order_internal_routing_duration_seconds_bucket",
+        "chirify_strategy_rms_order_ack_unrecorded_total",
+        "chirify_websocket_proxy_tick_staleness_seconds",
+        "chirify_websocket_post_failover_recovery_seconds",
+        "chirify_tenant_static_egress_ip_mismatch_total",
+        "chirify_eventbus_worm_events_published_total",
+        "chirify_ib_gateway_close_wait_duration_seconds",
+        "chirify_ib_gateway_api_readiness_probe_success",
+    ):
+        assert metric_name in body, f"Missing SLO metric {metric_name} from pod /metrics"
+    assert 'tenant_id="ten_p3_metrics"' in body
+
+

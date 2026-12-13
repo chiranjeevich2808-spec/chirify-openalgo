@@ -1381,8 +1381,19 @@ def load_and_check_env_variables() -> None:
         if not fernet_salt or fernet_salt.startswith("OPENALGO_PLACEHOLDER_"):
             print("\nError: Managed pod missing or placeholder FERNET_SALT in environment.")
             sys.exit(1)
-        if os.path.isfile(sample_env_path):
-            load_dotenv(sample_env_path, override=False)
+        # Never load .sample.env in managed pods (it sets FLASK_ENV=development and WEBSOCKET_HOST=127.0.0.1)
+        managed_defaults = {
+            "FLASK_ENV": "production",
+            "WEBSOCKET_HOST": "0.0.0.0",
+            "WEBSOCKET_PORT": "8765",
+            "WEBSOCKET_PROXY_MODE": "external",
+            "TRUST_PROXY_HEADERS": "true",
+            "LOG_TO_FILE": "False",
+            "ZMQ_HOST": "127.0.0.1",
+            "ZMQ_PORT": "5555",
+        }
+        for k, v in managed_defaults.items():
+            os.environ.setdefault(k, v)
         return
 
     # A new install with no .env gets one, made from .sample.env with fresh

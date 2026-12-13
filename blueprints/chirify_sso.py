@@ -32,12 +32,14 @@ import hmac
 import json
 import os
 import secrets
+import sqlite3
 import time
 from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from flask import Blueprint, Response, jsonify, make_response, redirect, request, session
 
@@ -142,10 +144,65 @@ def resolve_sso_secret(env: Mapping[str, str] | None = None) -> str:
     return _clean_env_val(source.get("CHIRIFY_ENTITLEMENT_SECRET"))
 
 
+_SAFE_NEXT_PREFIXES: tuple[str, ...] = (
+    "/broker",
+    "/dashboard",
+    "/analyzer",
+    "/settings",
+    "/strategies",
+    "/logs",
+    "/orderbook",
+    "/tradebook",
+    "/positions",
+)
+
+
+def _validate_safe_next_path(raw_next: Any) -> str | None:
+    """Validate that an SSO post-login redirect target is strictly a safe relative path."""
+    if not isinstance(raw_next, str):
+        return None
+    candidate = raw_next.strip()
+    if not candidate or len(candidate) > 512:
+        return None
+    if any(ch in candidate for ch in ("\r", "\n", "\x00", "\\")):
+        return None
+    if not candidate.startswith("/") or candidate.startswith("//"):
+        return None
+    parsed = urlsplit(candidate)
+    if parsed.scheme or parsed.netloc:
+        return None
+    path_only = parsed.path or "/"
+    if any(path_only == prefix or path_only.startswith(f"{prefix}/") for prefix in _SAFE_NEXT_PREFIXES):
+        return candidate
+    return None
+
+
+def _sso_jti_db_path() -> Path:
+    from services import chirify_live_gate
+
+    return chirify_live_gate._persistent_state_dir() / "chirify_sso_jtis.db"
+
+
+def _connect_jti_db() -> sqlite3.Connection:
+    db_path = _sso_jti_db_path()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=5.0)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS consumed_sso_jtis (jti TEXT PRIMARY KEY, exp_epoch REAL NOT NULL)"
+    )
+    return conn
+
+
 def reset_consumed_jtis() -> None:
-    """Clear in-memory consumed JTI replay cache (intended for deterministic unit tests)."""
+    """Clear in-memory and SQLite consumed JTI replay caches (intended for deterministic tests)."""
     with _JTI_LOCK:
         _CONSUMED_JTIS.clear()
+        try:
+            with _connect_jti_db() as conn:
+                conn.execute("DELETE FROM consumed_sso_jtis")
+                conn.commit()
+        except Exception:
+            pass
 
 
 def _prune_expired_jtis_locked(now: float) -> None:
@@ -343,28 +400,47 @@ def verify_and_consume_sso_ticket(
 
     with _JTI_LOCK:
         _prune_expired_jtis_locked(now)
-        if jti in _CONSUMED_JTIS:
-            raise SSOTicketReplayError("SSO ticket jti has already been used.")
-        max_entries = max(1, int(MAX_CONSUMED_JTIS))
-        if len(_CONSUMED_JTIS) >= max_entries:
-            evict_count = len(_CONSUMED_JTIS) - max_entries + 1
-            if evict_count == 1:
-                oldest_keys = [min(_CONSUMED_JTIS, key=_CONSUMED_JTIS.__getitem__)]
-            else:
-                oldest_keys = [
-                    key
-                    for key, _ in heapq.nsmallest(
-                        evict_count, _CONSUMED_JTIS.items(), key=lambda item: item[1]
-                    )
-                ]
-            for key in oldest_keys:
-                _CONSUMED_JTIS.pop(key, None)
-            logger.warning(
-                "[ChirifySSO] Consumed JTI replay cache reached capacity "
-                f"({max_entries}); evicted {len(oldest_keys)} oldest-expiring "
-                "entry(s) to prevent unbounded memory growth."
-            )
-        _CONSUMED_JTIS[jti] = float(exp)
+        cutoff = now - IAT_CLOCK_SKEW_GRACE_SECONDS
+        with _connect_jti_db() as conn:
+            conn.execute("DELETE FROM consumed_sso_jtis WHERE exp_epoch < ?", (cutoff,))
+            if jti in _CONSUMED_JTIS:
+                raise SSOTicketReplayError("SSO ticket jti has already been used.")
+            existing_row = conn.execute(
+                "SELECT 1 FROM consumed_sso_jtis WHERE jti = ?",
+                (jti,),
+            ).fetchone()
+            if existing_row is not None:
+                raise SSOTicketReplayError("SSO ticket jti has already been used.")
+
+            max_entries = max(1, int(MAX_CONSUMED_JTIS))
+            if len(_CONSUMED_JTIS) >= max_entries:
+                evict_count = len(_CONSUMED_JTIS) - max_entries + 1
+                if evict_count == 1:
+                    oldest_keys = [min(_CONSUMED_JTIS, key=_CONSUMED_JTIS.__getitem__)]
+                else:
+                    oldest_keys = [
+                        key
+                        for key, _ in heapq.nsmallest(
+                            evict_count, _CONSUMED_JTIS.items(), key=lambda item: item[1]
+                        )
+                    ]
+                for key in oldest_keys:
+                    _CONSUMED_JTIS.pop(key, None)
+                    conn.execute("DELETE FROM consumed_sso_jtis WHERE jti = ?", (key,))
+                logger.warning(
+                    "[ChirifySSO] Consumed JTI replay cache reached capacity "
+                    f"({max_entries}); evicted {len(oldest_keys)} oldest-expiring "
+                    "entry(s) to prevent unbounded memory growth."
+                )
+            _CONSUMED_JTIS[jti] = float(exp)
+            try:
+                conn.execute(
+                    "INSERT INTO consumed_sso_jtis (jti, exp_epoch) VALUES (?, ?)",
+                    (jti, float(exp)),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise SSOTicketReplayError("SSO ticket jti has already been used.") from exc
+            conn.commit()
 
     raw_username = payload.get("username")
     username = str(raw_username).strip() if isinstance(raw_username, str) and raw_username.strip() else None
@@ -531,7 +607,15 @@ def sso_handoff():
 
     resumed = _try_resume_broker_session(user.username)
     resumed_broker = session.get("broker") if resumed is not None else None
-    target_redirect = "/dashboard" if resumed is not None else "/broker"
+    raw_next = request.args.get("next")
+    if not raw_next and request.method == "POST":
+        post_json = request.get_json(silent=True)
+        if isinstance(post_json, Mapping):
+            raw_next = post_json.get("next")
+        if not raw_next:
+            raw_next = request.form.get("next")
+    safe_next = _validate_safe_next_path(raw_next)
+    target_redirect = safe_next or ("/dashboard" if resumed is not None else "/broker")
 
     log_login_attempt(
         user.username,

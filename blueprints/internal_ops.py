@@ -41,6 +41,7 @@ import re
 import secrets
 import sys
 import tempfile
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -505,6 +506,136 @@ def _emit_internal_worm_safe(event_type: str, payload: dict[str, Any]) -> WormAu
         return WormAuditWriter(fallback_dir / "worm_audit.jsonl").append(event_type, payload)
 
 
+def _apply_persisted_risk_limits(risk_limits: Mapping[str, Any]) -> dict[str, Any]:
+    """Persist numeric risk guardrails to durable state, env vars, and agent settings DB."""
+    clean_limits: dict[str, Any] = {}
+    if risk_limits.get("max_daily_loss") is not None:
+        clean_limits["max_daily_loss"] = float(risk_limits["max_daily_loss"])
+    if risk_limits.get("max_order_notional") is not None:
+        clean_limits["max_order_notional"] = float(risk_limits["max_order_notional"])
+    if risk_limits.get("max_ltp_deviation_pct") is not None:
+        clean_limits["max_ltp_deviation_pct"] = float(risk_limits["max_ltp_deviation_pct"])
+    if risk_limits.get("max_orders_per_second") is not None:
+        clean_limits["max_orders_per_second"] = int(risk_limits["max_orders_per_second"])
+
+    if clean_limits:
+        chirify_live_gate.persist_risk_limits(clean_limits)
+
+    agent_synced = False
+    try:
+        from database import agent_db
+        from services.agent import settings as agent_settings
+
+        agent_db.Base.metadata.create_all(agent_db.engine)
+        agent_payload: dict[str, Any] = {}
+        if "max_order_notional" in clean_limits:
+            agent_payload[agent_settings.KEY_MAX_ORDER_VALUE] = Decimal(
+                str(clean_limits["max_order_notional"])
+            )
+        if "max_ltp_deviation_pct" in clean_limits:
+            agent_payload[agent_settings.KEY_MAX_PRICE_DEVIATION_PCT] = Decimal(
+                str(clean_limits["max_ltp_deviation_pct"])
+            )
+        if agent_payload:
+            agent_settings.set_risk_limits(**agent_payload)
+            agent_synced = True
+    except Exception as exc:
+        logger.warning(f"[InternalOps] Agent settings risk limit sync skipped: {exc}")
+
+    return {"risk_limits": clean_limits, "agent_settings_synced": agent_synced}
+
+
+@internal_ops_bp.route("/risk-limits/sync", methods=["POST"])
+def sync_risk_limits():
+    """Persist Step 6 deterministic risk limits pushed by chirify-control."""
+    auth_error = _require_internal_ops_auth()
+    if auth_error is not None:
+        return auth_error
+
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        return (
+            jsonify(
+                {
+                    "status": "error",
+                    "code": "invalid_payload",
+                    "message": "Request body must be a JSON object.",
+                }
+            ),
+            400,
+        )
+
+    try:
+        max_daily_loss = float(body["max_daily_loss"])
+        max_order_notional = float(body["max_order_notional"])
+        max_ltp_deviation_pct = float(body.get("max_ltp_deviation_pct", 1.5))
+        max_orders_per_second = int(body.get("max_orders_per_second", 9))
+    except (KeyError, TypeError, ValueError):
+        return (
+            jsonify(
+                {
+                    "status": "error",
+                    "code": "invalid_risk_limits",
+                    "message": "Numeric max_daily_loss and max_order_notional are required.",
+                }
+            ),
+            400,
+        )
+
+    if max_daily_loss <= 0 or max_order_notional <= 0:
+        return (
+            jsonify(
+                {
+                    "status": "error",
+                    "code": "invalid_risk_limits",
+                    "message": "max_daily_loss and max_order_notional must be strictly > 0.",
+                }
+            ),
+            422,
+        )
+    if not (0.1 <= max_ltp_deviation_pct <= 20.0) or not (1 <= max_orders_per_second <= 50):
+        return (
+            jsonify(
+                {
+                    "status": "error",
+                    "code": "invalid_risk_limits",
+                    "message": "max_ltp_deviation_pct must be in [0.1, 20.0] and max_orders_per_second in [1, 50].",
+                }
+            ),
+            422,
+        )
+
+    applied = _apply_persisted_risk_limits(
+        {
+            "max_daily_loss": max_daily_loss,
+            "max_order_notional": max_order_notional,
+            "max_ltp_deviation_pct": max_ltp_deviation_pct,
+            "max_orders_per_second": max_orders_per_second,
+        }
+    )
+    worm_record = _emit_internal_worm_safe(
+        "chirify_risk_limits_synced",
+        {
+            **applied["risk_limits"],
+            "agent_settings_synced": applied["agent_settings_synced"],
+        },
+    )
+    return (
+        jsonify(
+            {
+                "status": "ok",
+                "risk_limits": applied["risk_limits"],
+                "agent_settings_synced": applied["agent_settings_synced"],
+                "worm_audit": {
+                    "seq_no": worm_record.seq_no,
+                    "record_hash": worm_record.record_hash,
+                },
+            }
+        ),
+        200,
+    )
+
+
 @internal_ops_bp.route("/entitlements/sync", methods=["POST"])
 def sync_entitlements():
     """Verify and hot-apply a signed Chirify Entitlement JWT into the running tenant pod."""
@@ -604,10 +735,41 @@ def sync_entitlements():
 
     with _ENTITLEMENT_SYNC_LOCK:
         os.environ["CHIRIFY_ENTITLEMENT_TOKEN"] = token
+        chirify_live_gate.persist_entitlement_token(token)
         if should_enable_gate:
             os.environ["CHIRIFY_ENFORCE_LIVE_GATE"] = "true"
 
+    risk_sync_info: dict[str, Any] | None = None
+    raw_risk = body.get("risk_limits")
+    if isinstance(raw_risk, dict) and raw_risk:
+        risk_sync_info = _apply_persisted_risk_limits(raw_risk)
+    elif claims.max_daily_loss > 0 and claims.max_order_notional > 0:
+        risk_sync_info = _apply_persisted_risk_limits(
+            {
+                "max_daily_loss": claims.max_daily_loss,
+                "max_order_notional": claims.max_order_notional,
+            }
+        )
+
     verdict = chirify_live_gate.evaluate_live_gate(claims)
+    target_analyze_mode = (not verdict.allowed) or (body.get("live_mode_unlocked") is False)
+    applied_analyze_mode: bool | None = None
+    try:
+        from database import settings_db
+        from services.analyzer_service import apply_analyze_mode
+
+        settings_db.Base.metadata.create_all(settings_db.engine)
+        applied_analyze_mode = bool(
+            apply_analyze_mode(
+                target_analyze_mode,
+                with_scheduler=False,
+                catchup=False,
+                broker=claims.broker_name or None,
+            )
+        )
+    except Exception as exc:
+        logger.warning(f"[InternalOps] analyze_mode sync during entitlements/sync skipped: {exc}")
+
     worm_record = _emit_internal_worm_safe(
         "chirify_entitlement_synced",
         {
@@ -619,24 +781,26 @@ def sync_entitlements():
             "exchange_algo_id": claims.exchange_algo_id,
             "static_ip_verified": claims.static_ip_verified,
             "enforce_live_gate": chirify_live_gate.is_live_gate_enforced(),
+            "analyze_mode": applied_analyze_mode,
             "entitlement_token": REDACTED_VALUE,
         },
     )
 
-    return (
-        jsonify(
-            {
-                "status": "ok",
-                "tenant_id": claims.tenant_id,
-                "live_gate": verdict.as_dict(),
-                "worm_audit": {
-                    "seq_no": worm_record.seq_no,
-                    "record_hash": worm_record.record_hash,
-                },
-            }
-        ),
-        200,
-    )
+    resp_body: dict[str, Any] = {
+        "status": "ok",
+        "tenant_id": claims.tenant_id,
+        "live_gate": verdict.as_dict(),
+        "worm_audit": {
+            "seq_no": worm_record.seq_no,
+            "record_hash": worm_record.record_hash,
+        },
+    }
+    if applied_analyze_mode is not None:
+        resp_body["analyze_mode"] = applied_analyze_mode
+    if risk_sync_info is not None:
+        resp_body["risk_limits"] = risk_sync_info["risk_limits"]
+        resp_body["agent_settings_synced"] = risk_sync_info["agent_settings_synced"]
+    return jsonify(resp_body), 200
 
 
 _KILL_SWITCH_LOCK = real_threading.Lock()
@@ -2449,11 +2613,16 @@ def _build_gate3_policy_from_env():
         except ValueError:
             return default
 
+    persisted = chirify_live_gate.load_persisted_risk_limits()
+    ops_raw = os.getenv("CHIRIFY_MAX_ORDERS_PER_SECOND") or os.getenv("CHIRIFY_MAX_OPS") or persisted.get("max_orders_per_second") or 9
+    notional_raw = os.getenv("CHIRIFY_MAX_ORDER_NOTIONAL") or persisted.get("max_order_notional") or "500000"
+    dev_raw = os.getenv("CHIRIFY_MAX_LTP_DEVIATION_PCT") or persisted.get("max_ltp_deviation_pct") or "5.0"
+
     return Gate3Policy(
-        max_orders_per_second=max(1, min(9, _int_env("CHIRIFY_MAX_OPS", 9))),
+        max_orders_per_second=max(1, min(50, int(ops_raw))),
         max_quantity=max(1, _int_env("CHIRIFY_MAX_ORDER_QUANTITY", 1000)),
-        max_order_notional=_dec_env("CHIRIFY_MAX_ORDER_NOTIONAL", "500000"),
-        max_ltp_deviation_pct=_dec_env("CHIRIFY_MAX_LTP_DEVIATION_PCT", "5.0"),
+        max_order_notional=Decimal(str(notional_raw)),
+        max_ltp_deviation_pct=Decimal(str(dev_raw)),
         duplicate_cooldown_seconds=max(0.0, _float_env("CHIRIFY_DUPLICATE_COOLDOWN_SEC", 5.0)),
     )
 
@@ -3349,6 +3518,11 @@ def configure_broker_endpoint():
     api_key = str(body.get("api_key") or "").strip()
     api_secret = str(body.get("api_secret") or "").strip()
     auth_token = str(body.get("auth_token") or "").strip()
+    redirect_url = str(body.get("redirect_url") or "").strip()
+    totp_secret = str(body.get("totp_secret") or "").strip()
+    client_code = str(body.get("client_code") or "").strip()
+    market_data_api_key = str(body.get("market_data_api_key") or "").strip()
+    market_data_api_secret = str(body.get("market_data_api_secret") or "").strip()
     username = (
         _resolve_pod_username(body.get("username") if isinstance(body.get("username"), str) else None)
         or (os.getenv("CHIRIFY_ADMIN_USER") or "chirify_owner").strip()
@@ -3357,6 +3531,18 @@ def configure_broker_endpoint():
         os.environ["BROKER_API_KEY"] = api_key
     if api_secret:
         os.environ["BROKER_API_SECRET"] = api_secret
+    if redirect_url:
+        os.environ["REDIRECT_URL"] = redirect_url
+    if market_data_api_key:
+        os.environ["BROKER_API_KEY_MARKET"] = market_data_api_key
+    if market_data_api_secret:
+        os.environ["BROKER_API_SECRET_MARKET"] = market_data_api_secret
+    if client_code:
+        os.environ["BROKER_CLIENT_CODE"] = client_code
+        os.environ["CHIRIFY_BROKER_CLIENT_CODE"] = client_code
+    if totp_secret:
+        os.environ["BROKER_TOTP_SECRET"] = totp_secret
+        os.environ["CHIRIFY_BROKER_TOTP_SECRET"] = totp_secret
 
     keys_persisted = False
     if api_key and (os.getenv("DATABASE_URL") or "database.broker_keys_db" in sys.modules):
@@ -3369,7 +3555,10 @@ def configure_broker_endpoint():
                 {
                     "api_key": api_key,
                     "api_secret": api_secret,
+                    "api_key_market": market_data_api_key,
+                    "api_secret_market": market_data_api_secret,
                 },
+                redirect_url=redirect_url if redirect_url else None,
             )
             keys_persisted = bool(saved)
         except Exception as exc:
@@ -3379,11 +3568,13 @@ def configure_broker_endpoint():
     token_persisted = False
     oauth_required = False
     oauth_url: str | None = None
+    oauth_path: str | None = None
 
     if is_oauth_broker and not auth_token:
         oauth_required = True
+        oauth_path = f"/broker?broker={broker}"
         host_srv = (os.getenv("HOST_SERVER") or "").strip().rstrip("/")
-        oauth_url = f"{host_srv}/auth/login/{broker}" if host_srv else f"/auth/login/{broker}"
+        oauth_url = f"{host_srv}{oauth_path}" if host_srv else oauth_path
     else:
         resolved_token = auth_token or api_key
         if resolved_token:
@@ -3419,32 +3610,37 @@ def configure_broker_endpoint():
             "oauth_required": oauth_required,
             "contracts_synced": contracts_synced,
             "has_api_key": bool(api_key),
+            "has_redirect_url": bool(redirect_url),
+            "has_client_code": bool(client_code),
+            "has_totp_secret": bool(totp_secret),
+            "has_market_data_key": bool(market_data_api_key),
         },
     )
-    return (
-        jsonify(
-            {
-                "status": "ok",
-                "broker": broker,
-                "configured": True,
-                "keys_persisted": keys_persisted,
-                "token_persisted": token_persisted,
-                "oauth_required": oauth_required,
-                "oauth_url": oauth_url,
-                "contracts_synced": contracts_synced,
-                "worm_audit": {
-                    "seq_no": worm_record.seq_no,
-                    "record_hash": worm_record.record_hash,
-                },
-            }
-        ),
-        200,
-    )
+    resp_data: dict[str, Any] = {
+        "status": "ok",
+        "broker": broker,
+        "configured": True,
+        "keys_persisted": keys_persisted,
+        "token_persisted": token_persisted,
+        "oauth_required": oauth_required,
+        "oauth_url": oauth_url,
+        "oauth_path": oauth_path,
+        "contracts_synced": contracts_synced,
+        "has_redirect_url": bool(redirect_url),
+        "has_client_code": bool(client_code),
+        "has_totp_secret": bool(totp_secret),
+        "has_market_data_key": bool(market_data_api_key),
+        "worm_audit": {
+            "seq_no": worm_record.seq_no,
+            "record_hash": worm_record.record_hash,
+        },
+    }
+    return jsonify(resp_data), 200
 
 
 @internal_ops_bp.route("/sandbox/verified-fills", methods=["GET"])
 def verified_sandbox_fills_endpoint():
-    """Count genuinely filled paper orders in this pod's SQLite SandboxOrders table."""
+    """Count genuinely filled paper orders and unhandled RMS breaches in SQLite SandboxOrders."""
     from database.sandbox_db import Base, SandboxOrders, db_session, engine
 
     Base.metadata.create_all(bind=engine)
@@ -3468,16 +3664,39 @@ def verified_sandbox_fills_endpoint():
             }
             for r in rows
         ]
+        rejected_rows = (
+            session.query(SandboxOrders)
+            .filter(SandboxOrders.order_status.in_(["rejected", "REJECTED"]))
+            .order_by(SandboxOrders.id.desc())
+            .all()
+        )
+        rms_breaches: list[dict[str, Any]] = []
+        for rej in rejected_rows:
+            reason_txt = str(getattr(rej, "rejection_reason", "") or "").strip()
+            if "user_cancel" in reason_txt.lower() or "manual_cancel" in reason_txt.lower():
+                continue
+            rms_breaches.append(
+                {
+                    "orderid": rej.orderid,
+                    "symbol": rej.symbol,
+                    "exchange": rej.exchange,
+                    "order_status": rej.order_status,
+                    "rejection_reason": reason_txt or "rms_or_margin_rejected",
+                }
+            )
     finally:
         db_session.remove()
 
     count = len(fills)
+    unhandled_breaches = len(rms_breaches)
     return (
         jsonify(
             {
                 "status": "ok",
                 "verified_fills": count,
-                "qualified": count >= 5,
+                "unhandled_rms_breaches": unhandled_breaches,
+                "rms_breaches": rms_breaches[:25],
+                "qualified": count >= 5 and unhandled_breaches == 0,
                 "min_required_fills": 5,
                 "fills": fills[:25],
             }
@@ -3755,7 +3974,15 @@ def qlib_rebalance_signals_endpoint():
     ordered_legs = [*sell_orders, *buy_orders]
 
     # Prompt-blind Gate 3 validation across all legs (execution itself paces <= 8 OPS in basket_order_service)
-    max_notional_dec = Decimal(str(body.get("max_order_notional") or os.getenv("CHIRIFY_MAX_ORDER_NOTIONAL") or "500000"))
+    persisted_limits = chirify_live_gate.load_persisted_risk_limits()
+    max_notional_dec = Decimal(
+        str(
+            body.get("max_order_notional")
+            or os.getenv("CHIRIFY_MAX_ORDER_NOTIONAL")
+            or persisted_limits.get("max_order_notional")
+            or "500000"
+        )
+    )
     max_qty = int(body.get("max_quantity") or os.getenv("CHIRIFY_MAX_ORDER_QTY") or 10000)
     policy = Gate3Policy(
         max_order_notional=max_notional_dec,

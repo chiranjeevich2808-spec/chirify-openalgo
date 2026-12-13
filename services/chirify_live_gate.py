@@ -179,20 +179,141 @@ def _b64url_decode(segment: str) -> bytes:
     return base64.urlsafe_b64decode(padded.encode("ascii"))
 
 
-def _kill_switch_state_path() -> Path:
+def _legacy_log_kill_switch_path() -> Path:
     log_dir = Path((os.getenv("LOG_DIR") or "log").strip() or "log")
     return log_dir / "chirify_kill_switch.state"
+
+
+def _persistent_state_dir() -> Path:
+    """Resolve persistent OpenAlgo state directory (/app/db in pods, tmp/LOG_DIR in isolated tests)."""
+    explicit = (os.getenv("CHIRIFY_STATE_DIR") or "").strip()
+    if explicit:
+        path = Path(explicit)
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    db_url = (os.getenv("DATABASE_URL") or "").strip()
+    if db_url.startswith("sqlite:///"):
+        raw_db_path = db_url[len("sqlite:///") :]
+        if raw_db_path and raw_db_path != ":memory:":
+            parent = Path(raw_db_path).parent
+            if str(parent).startswith("/app/db") or parent.is_dir():
+                parent.mkdir(parents=True, exist_ok=True)
+                return parent
+
+    if Path("/app/db").is_dir() and os.access("/app/db", os.W_OK):
+        return Path("/app/db")
+
+    env_log_dir = (os.getenv("LOG_DIR") or "").strip()
+    if env_log_dir:
+        path = Path(env_log_dir)
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    if Path("db").is_dir() and os.access("db", os.W_OK):
+        return Path("db")
+
+    path = Path("db")
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _kill_switch_state_path() -> Path:
+    return _persistent_state_dir() / "chirify_kill_switch.state"
+
+
+def _entitlement_token_state_path() -> Path:
+    return _persistent_state_dir() / "chirify_entitlement_token.jwt"
+
+
+def _risk_limits_state_path() -> Path:
+    return _persistent_state_dir() / "chirify_risk_limits.json"
 
 
 def persist_emergency_kill_switch(engaged: bool) -> Path:
     """Persist DORA emergency kill-switch state across pod restarts."""
     state_path = _kill_switch_state_path()
+    legacy_path = _legacy_log_kill_switch_path()
     state_path.parent.mkdir(parents=True, exist_ok=True)
     if engaged:
         state_path.write_text("true\n", encoding="utf-8")
-    elif state_path.exists():
-        state_path.unlink(missing_ok=True)
+        try:
+            os.chmod(state_path, 0o600)
+        except OSError:
+            pass
+    else:
+        if state_path.exists():
+            state_path.unlink(missing_ok=True)
+        if legacy_path != state_path and legacy_path.exists():
+            legacy_path.unlink(missing_ok=True)
     return state_path
+
+
+def persist_entitlement_token(token: str) -> Path:
+    """Persist the latest verified CHIRIFY_ENTITLEMENT_TOKEN across pod restarts."""
+    token_path = _entitlement_token_state_path()
+    clean = str(token or "").strip()
+    token_path.parent.mkdir(parents=True, exist_ok=True)
+    if clean:
+        token_path.write_text(f"{clean}\n", encoding="utf-8")
+        try:
+            os.chmod(token_path, 0o600)
+        except OSError:
+            pass
+    elif token_path.exists():
+        token_path.unlink(missing_ok=True)
+    return token_path
+
+
+def load_persisted_entitlement_token() -> str:
+    """Load persisted CHIRIFY_ENTITLEMENT_TOKEN from persistent state directory, or ''."""
+    token_path = _entitlement_token_state_path()
+    try:
+        if token_path.is_file():
+            return token_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+    return ""
+
+
+def persist_risk_limits(limits: Mapping[str, Any]) -> Path:
+    """Persist synchronized control-plane risk limits across pod restarts and refresh env vars."""
+    limits_path = _risk_limits_state_path()
+    limits_path.parent.mkdir(parents=True, exist_ok=True)
+    normalized = {
+        "max_daily_loss": float(limits["max_daily_loss"]) if limits.get("max_daily_loss") is not None else None,
+        "max_order_notional": float(limits["max_order_notional"]) if limits.get("max_order_notional") is not None else None,
+        "max_ltp_deviation_pct": float(limits["max_ltp_deviation_pct"]) if limits.get("max_ltp_deviation_pct") is not None else None,
+        "max_orders_per_second": int(limits["max_orders_per_second"]) if limits.get("max_orders_per_second") is not None else None,
+        "synced_at_epoch": int(time.time()),
+    }
+    limits_path.write_text(json.dumps(normalized, sort_keys=True) + "\n", encoding="utf-8")
+    try:
+        os.chmod(limits_path, 0o600)
+    except OSError:
+        pass
+    if normalized["max_daily_loss"] is not None:
+        os.environ["CHIRIFY_MAX_DAILY_LOSS"] = str(normalized["max_daily_loss"])
+    if normalized["max_order_notional"] is not None:
+        os.environ["CHIRIFY_MAX_ORDER_NOTIONAL"] = str(normalized["max_order_notional"])
+    if normalized["max_ltp_deviation_pct"] is not None:
+        os.environ["CHIRIFY_MAX_LTP_DEVIATION_PCT"] = str(normalized["max_ltp_deviation_pct"])
+    if normalized["max_orders_per_second"] is not None:
+        os.environ["CHIRIFY_MAX_ORDERS_PER_SECOND"] = str(normalized["max_orders_per_second"])
+    return limits_path
+
+
+def load_persisted_risk_limits() -> dict[str, Any]:
+    """Load persisted risk limits JSON dictionary, or {}."""
+    limits_path = _risk_limits_state_path()
+    try:
+        if limits_path.is_file():
+            raw = json.loads(limits_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return raw
+    except (OSError, ValueError):
+        pass
+    return {}
 
 
 def is_emergency_kill_switch_engaged(env: Mapping[str, str] | None = None) -> bool:
@@ -202,15 +323,15 @@ def is_emergency_kill_switch_engaged(env: Mapping[str, str] | None = None) -> bo
     if raw in TRUTHY_VALUES:
         return True
     if env is None:
-        if raw in {"false", "0", "no", "f", "off"}:
-            # Persisted file wins only if operator toggled kill-switch on via internal_ops (which sets both env & file)
-            pass
-        try:
-            state_path = _kill_switch_state_path()
-            if state_path.is_file() and state_path.read_text(encoding="utf-8").strip().lower() in TRUTHY_VALUES:
-                return True
-        except OSError:
-            pass
+        for candidate in (_kill_switch_state_path(), _legacy_log_kill_switch_path()):
+            try:
+                if (
+                    candidate.is_file()
+                    and candidate.read_text(encoding="utf-8").strip().lower() in TRUTHY_VALUES
+                ):
+                    return True
+            except OSError:
+                pass
     return False
 
 
@@ -490,6 +611,8 @@ def check_live_mode_transition(
     if resolved_claims is None:
         secret = str(effective_env.get("CHIRIFY_ENTITLEMENT_SECRET") or "")
         token = str(effective_env.get("CHIRIFY_ENTITLEMENT_TOKEN") or "")
+        if not token and env is None:
+            token = load_persisted_entitlement_token()
         try:
             resolved_claims = verify_entitlement_token(token, secret, now_epoch=now_epoch)
         except EntitlementVerificationError as exc:

@@ -237,9 +237,15 @@ def create_app():
     app.secret_key = _app_key
     app.config["SQLALCHEMY_DATABASE_URI"] = os.getenv("DATABASE_URL")
 
-    # Dynamic cookie security configuration based on HOST_SERVER
+    # Dynamic cookie security configuration based on HOST_SERVER / CHIRIFY_COOKIE_SECURE
     HOST_SERVER = os.getenv("HOST_SERVER", "http://127.0.0.1:5000")
-    USE_HTTPS = HOST_SERVER.startswith("https://")
+    _cookie_secure_override = os.getenv("CHIRIFY_COOKIE_SECURE", "").strip().lower()
+    if _cookie_secure_override in {"true", "1", "yes"}:
+        USE_HTTPS = True
+    elif _cookie_secure_override in {"false", "0", "no"}:
+        USE_HTTPS = False
+    else:
+        USE_HTTPS = HOST_SERVER.startswith("https://")
 
     # Configure session cookie security
     session_cookie_name = os.getenv("SESSION_COOKIE_NAME", "session")
