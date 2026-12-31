@@ -216,3 +216,66 @@ def close_all_positions(
             **kwargs,
         )
     return {"status": "success", "message": "All Open Positions SquaredOff"}, 200
+
+
+cancel_all_order_api = cancel_all_orders_api
+
+
+def get_trade_book(
+    auth: str, *, web_client: IBKROAuthWebClient | None = None
+) -> list[dict[str, Any]]:
+    """Fetch recent IBKR executions via ``GET /iserver/account/trades``."""
+    client = web_client or IBKROAuthWebClient(auth, owner_id="tradebook")
+    status_code, resp = client.request("GET", "/iserver/account/trades")
+    return resp if status_code == 200 and isinstance(resp, list) else []
+
+
+def get_open_position(
+    tradingsymbol: str,
+    exchange: str,
+    producttype: str,
+    auth: str,
+    *,
+    account_id: str | None = None,
+    web_client: IBKROAuthWebClient | None = None,
+) -> float:
+    """Return signed open position quantity for a symbol (raises on read failure so smart orders fail closed)."""
+    acct = (account_id or os.getenv("IBKR_ACCOUNT_ID") or "DU000000").strip()
+    client = web_client or IBKROAuthWebClient(auth, owner_id=f"pos_{acct}")
+    status_code, resp = client.request("GET", f"/portfolio/{acct}/positions/0")
+    if status_code != 200 or not isinstance(resp, list):
+        raise RuntimeError(f"IBKR position read failed (HTTP {status_code})")
+    target = tradingsymbol.strip().upper()
+    for pos in resp:
+        sym = str(pos.get("contractDesc") or pos.get("ticker") or "").strip().upper()
+        if sym == target:
+            return float(pos.get("position") or 0.0)
+    return 0.0
+
+
+def place_smartorder_api(
+    data: Mapping[str, Any],
+    auth: str,
+    *,
+    account_id: str | None = None,
+    web_client: IBKROAuthWebClient | None = None,
+) -> tuple[_RespShim, dict[str, Any], str | None]:
+    """Compute delta between target ``position_size`` and live IBKR position, failing closed on read errors."""
+    try:
+        symbol = str(data.get("symbol") or "").strip().upper()
+        exchange = str(data.get("exchange") or "US_EQUITY").strip().upper()
+        current_pos = get_open_position(
+            symbol, exchange, str(data.get("product") or "CNC"), auth, account_id=account_id, web_client=web_client
+        )
+        target_pos = float(data.get("position_size", 0))
+        delta = target_pos - current_pos
+        if abs(delta) < 1e-9:
+            return _RespShim(200), {"status": "success", "message": "Position already at target"}, None
+        order_payload = dict(data)
+        order_payload["action"] = "BUY" if delta > 0 else "SELL"
+        order_payload["quantity"] = abs(delta)
+        return place_order_api(order_payload, auth, account_id=account_id, web_client=web_client)
+    except Exception as exc:
+        logger.error(f"[IBKR] Smart order failed closed: {exc}")
+        return _RespShim(400), {"status": "error", "message": str(exc)}, None
+

@@ -82,3 +82,42 @@ def authenticate_broker(
         registry.release(ex_id, key, holder_id=holder_id)
         logger.exception(f"[CCXT] Authentication error on {ex_id}: {exc}")
         return None, str(exc)
+
+
+def create_ccxt_exchange_instance(
+    auth_token: str | None = None,
+    *,
+    exchange_id: str | None = None,
+    api_secret: str | None = None,
+    password: str | None = None,
+    sandbox: bool = False,
+) -> Any:
+    """Lazily instantiate a real ``ccxt`` exchange object from OpenAlgo auth token + env."""
+    try:
+        import importlib
+
+        ccxt_mod = importlib.import_module("ccxt")
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            "The 'ccxt' package is not installed. Install with `uv pip install ccxt` to enable live CCXT exchanges."
+        ) from exc
+
+    raw_tok = (auth_token or "").strip()
+    parsed_ex = ""
+    parsed_key = ""
+    if ":" in raw_tok:
+        parsed_ex, parsed_key = [s.strip() for s in raw_tok.split(":", 1)]
+    ex_id = (exchange_id or parsed_ex or os.getenv("CCXT_EXCHANGE_ID") or "binance").strip().lower()
+    key = (parsed_key or os.getenv("BROKER_API_KEY") or "").strip()
+    secret = (api_secret if api_secret is not None else os.getenv("BROKER_API_SECRET", "")).strip()
+    pwd = password if password is not None else (os.getenv("CCXT_PASSWORD") or None)
+
+    exchange_cls = getattr(ccxt_mod, ex_id, None)
+    if exchange_cls is None:
+        raise ValueError(f"Unsupported CCXT exchange_id {ex_id!r}.")
+    cfg = build_ccxt_exchange_config(api_key=key, api_secret=secret, password=pwd)
+    inst = exchange_cls(cfg)
+    if sandbox:
+        configure_sandbox_mode(inst, enabled=True)
+    return inst
+

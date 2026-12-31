@@ -278,7 +278,29 @@ def _resolve_ib_gateway_readiness_gauge() -> int:
     if raw_env:
         return 1 if is_truthy(raw_env) else 0
 
+    try:
+        from broker.ibkr.api.tws_gateway_probe import get_last_ib_gateway_probe_result
+
+        probe_res = get_last_ib_gateway_probe_result()
+        if probe_res is not None:
+            return 1 if probe_res.healthy else 0
+    except Exception:
+        pass
+
     return 0
+
+
+def _resolve_ib_gateway_close_wait_seconds() -> float:
+    """Return latest observed IB Gateway CLOSE_WAIT hang duration in seconds."""
+    try:
+        from broker.ibkr.api.tws_gateway_probe import get_last_ib_gateway_probe_result
+
+        probe_res = get_last_ib_gateway_probe_result()
+        if probe_res is not None and not probe_res.healthy:
+            return round(float(probe_res.silence_seconds), 3)
+    except Exception:
+        pass
+    return 0.0
 
 
 @chirify_probes_bp.route("/healthz", methods=["GET", "HEAD"])
@@ -360,6 +382,7 @@ def pod_prometheus_metrics():
         1 if ((require_static_egress or egress_file_present) and not static_egress_verified) else 0
     )
     ib_gateway_ready = _resolve_ib_gateway_readiness_gauge()
+    ib_close_wait_sec = _resolve_ib_gateway_close_wait_seconds()
     tenant_id = _clean_env_val(os.getenv("CHIRIFY_TENANT_ID")) or "pod"
 
     lines = [
@@ -396,7 +419,7 @@ def pod_prometheus_metrics():
         f'chirify_websocket_post_failover_recovery_seconds{{tenant_id="{tenant_id}"}} 0.0',
         "# HELP chirify_ib_gateway_close_wait_duration_seconds Interactive Brokers Gateway CLOSE_WAIT socket hang duration in seconds.",
         "# TYPE chirify_ib_gateway_close_wait_duration_seconds gauge",
-        f'chirify_ib_gateway_close_wait_duration_seconds{{tenant_id="{tenant_id}"}} 0.0',
+        f'chirify_ib_gateway_close_wait_duration_seconds{{tenant_id="{tenant_id}"}} {ib_close_wait_sec}',
         "",
     ]
     response = Response(

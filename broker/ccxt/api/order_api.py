@@ -191,3 +191,63 @@ def close_all_positions(
                 pos["symbol"], "market", side.lower(), contracts, None, {"reduceOnly": True}
             )
     return {"status": "success", "message": "All Open Positions SquaredOff"}, 200
+
+
+cancel_all_order_api = cancel_all_orders_api
+
+
+def get_trade_book(
+    auth: str, *, symbol: str | None = None, exchange_instance: Any | None = None
+) -> list[dict[str, Any]]:
+    if exchange_instance is None or not hasattr(exchange_instance, "fetch_my_trades"):
+        return []
+    return list(exchange_instance.fetch_my_trades(symbol))
+
+
+def get_open_position(
+    tradingsymbol: str,
+    exchange: str,
+    producttype: str,
+    auth: str,
+    *,
+    exchange_instance: Any | None = None,
+) -> float:
+    """Return signed open position contracts for a symbol (fails closed if exchange unavailable)."""
+    if exchange_instance is None or not hasattr(exchange_instance, "fetch_positions"):
+        raise RuntimeError("CCXT exchange instance not initialized")
+    positions = exchange_instance.fetch_positions()
+    target = tradingsymbol.strip().upper()
+    for pos in positions or []:
+        if str(pos.get("symbol") or "").strip().upper() == target:
+            contracts = float(pos.get("contracts") or 0.0)
+            side = str(pos.get("side") or "long").strip().lower()
+            return -abs(contracts) if side == "short" else abs(contracts)
+    return 0.0
+
+
+def place_smartorder_api(
+    data: Mapping[str, Any],
+    auth: str,
+    *,
+    exchange_instance: Any | None = None,
+    market: Mapping[str, Any] | None = None,
+) -> tuple[_RespShim, dict[str, Any], str | None]:
+    """Compute delta between target ``position_size`` and live CCXT position, failing closed on read errors."""
+    try:
+        symbol = str(data.get("symbol") or "").strip().upper()
+        exchange = str(data.get("exchange") or "CRYPTO_SWAP").strip().upper()
+        current_pos = get_open_position(
+            symbol, exchange, str(data.get("product") or "NRML"), auth, exchange_instance=exchange_instance
+        )
+        target_pos = float(data.get("position_size", 0))
+        delta = target_pos - current_pos
+        if abs(delta) < 1e-12:
+            return _RespShim(200), {"status": "success", "message": "Position already at target"}, None
+        order_payload = dict(data)
+        order_payload["action"] = "BUY" if delta > 0 else "SELL"
+        order_payload["quantity"] = abs(delta)
+        return place_order_api(order_payload, auth, exchange_instance=exchange_instance, market=market)
+    except Exception as exc:
+        logger.error(f"[CCXT] Smart order failed closed: {exc}")
+        return _RespShim(400), {"status": "error", "message": str(exc)}, None
+

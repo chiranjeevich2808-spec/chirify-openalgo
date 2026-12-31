@@ -165,7 +165,7 @@ class TWSGatewayReadinessProbe:
         with self._lock:
             if server_time is not None and sock_state != "CLOSE_WAIT":
                 self._last_healthy_at = now
-                return GatewayProbeResult(
+                res = GatewayProbeResult(
                     healthy=True,
                     state=sock_state,
                     silence_seconds=0.0,
@@ -173,6 +173,8 @@ class TWSGatewayReadinessProbe:
                     server_time=int(server_time),
                     reason="reqCurrentTime() succeeded",
                 )
+                record_ib_gateway_probe_result(res)
+                return res
 
             silence = max(0.0, now - self._last_healthy_at)
             recycled = False
@@ -194,7 +196,7 @@ class TWSGatewayReadinessProbe:
             logger.warning(f"[IBKR] Recycling hung TWS/IB Gateway ({self.host}:{self.port}): {reason}")
             recycle_cb(reason)
 
-        return GatewayProbeResult(
+        res = GatewayProbeResult(
             healthy=False,
             state="CLOSE_WAIT" if sock_state == "CLOSE_WAIT" else "UNRESPONSIVE",
             silence_seconds=silence,
@@ -202,6 +204,32 @@ class TWSGatewayReadinessProbe:
             server_time=None,
             reason=reason,
         )
+        record_ib_gateway_probe_result(res)
+        return res
+
+
+_LAST_PROBE_LOCK = real_threading.RLock()
+_LAST_PROBE_RESULT: GatewayProbeResult | None = None
+
+
+def record_ib_gateway_probe_result(result: GatewayProbeResult) -> None:
+    """Publish the latest IB Gateway readiness probe outcome for Prometheus ``/metrics``."""
+    global _LAST_PROBE_RESULT
+    with _LAST_PROBE_LOCK:
+        _LAST_PROBE_RESULT = result
+
+
+def get_last_ib_gateway_probe_result() -> GatewayProbeResult | None:
+    """Return the latest recorded :class:`GatewayProbeResult`, if any."""
+    with _LAST_PROBE_LOCK:
+        return _LAST_PROBE_RESULT
+
+
+def clear_last_ib_gateway_probe_result() -> None:
+    """Clear the cached probe result (for test isolation)."""
+    global _LAST_PROBE_RESULT
+    with _LAST_PROBE_LOCK:
+        _LAST_PROBE_RESULT = None
 
 
 class Sunday2FAScheduler:
