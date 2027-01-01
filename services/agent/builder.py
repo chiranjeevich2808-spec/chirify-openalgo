@@ -652,6 +652,20 @@ def build_model(resolved: ResolvedModel, *, reasoning_effort: str | None = None)
         # of the frame that holds the key.
         raise InvalidModelConfig(str(exc)) from None
 
+    if resolved.provider_kind == "openai_compatible" and "openrouter.ai" in (
+        (resolved.base_url or kwargs.get("api_base") or "").lower()
+    ):
+        from services.chirify_openrouter import get_embedded_openrouter_status
+
+        or_status = get_embedded_openrouter_status()
+        remaining_usd = or_status.get("remaining_usd")
+        if or_status.get("disabled") or (
+            remaining_usd is not None and float(remaining_usd) <= 0.0
+        ):
+            raise InvalidModelConfig(
+                "OpenRouter AI credit balance exhausted — recharge AI credits in Chirify Console."
+            )
+
     effort = _reasoning_effort(resolved, reasoning_effort)
     if effort:
         kwargs.setdefault("request_params", {})["reasoning_effort"] = effort

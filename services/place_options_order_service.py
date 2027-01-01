@@ -152,6 +152,13 @@ def place_options_order(
             if should_route_to_pending(api_key, "optionsorder"):
                 return queue_order(api_key, original_data, "optionsorder")
 
+        if not get_analyze_mode():
+            from services.chirify_live_gate import enforce_emergency_kill_switch_on_order
+
+            ks_refusal = enforce_emergency_kill_switch_on_order("optionsorder")
+            if ks_refusal is not None:
+                return ks_refusal
+
         # Extract option-specific parameters
         underlying = options_data.get("underlying")
         exchange = options_data.get("exchange")

@@ -419,6 +419,7 @@ def _serve_sdk_in_process(mcp_module: Any) -> None:
     sdk.client = httpx.Client(
         transport=httpx.WSGITransport(app=_InProcessWsgi(app)),
         timeout=getattr(sdk, "timeout", 120.0),
+        trust_env=False,
     )
     try:
         previous.close()
@@ -908,9 +909,28 @@ def _dispatch_tool_call(
             needed=needed,
             client_id=client_id,
             jti=jti,
+            granted_scopes=granted_scopes,
         )
     finally:
         _release_tool_call()
+
+
+def _get_persistent_mcp_order_guard():
+    from decimal import Decimal
+
+    from services.chirify_agent_guard import Gate3Policy, PromptBlindOrderGuard
+
+    max_notional = Decimal(str(os.getenv("CHIRIFY_MAX_ORDER_NOTIONAL") or "500000"))
+    max_qty = int(os.getenv("CHIRIFY_MAX_ORDER_QTY") or 10000)
+    policy_sig = (str(max_notional), max_qty)
+    guard = globals().get("_MCP_ORDER_GUARD_INSTANCE")
+    if guard is None or globals().get("_MCP_ORDER_GUARD_POLICY_SIG") != policy_sig:
+        guard = PromptBlindOrderGuard(
+            Gate3Policy(max_order_notional=max_notional, max_quantity=max_qty)
+        )
+        globals()["_MCP_ORDER_GUARD_INSTANCE"] = guard
+        globals()["_MCP_ORDER_GUARD_POLICY_SIG"] = policy_sig
+    return guard
 
 
 def _run_tool_call(
@@ -922,9 +942,116 @@ def _run_tool_call(
     needed: str,
     client_id: str,
     jti: str | None,
+    granted_scopes: list[str] | None = None,
 ):
     """Check the quota, run one tool and audit it. Holds a tool-call slot."""
+    from blueprints.internal_ops import _lookup_reference_ltp, is_allowed_internal_ip
+    from services.chirify_agent_guard import (
+        ALL_ORDER_MUTATING_TOOL_NAMES,
+        verify_remote_mcp_transport,
+    )
+    from services.chirify_live_gate import is_emergency_kill_switch_engaged
     from utils.mcp_tool_registry import SCOPE_WRITE_ORDERS
+
+    is_order_mutation = tool_name in ALL_ORDER_MUTATING_TOOL_NAMES or needed == SCOPE_WRITE_ORDERS
+    if is_order_mutation:
+        if is_emergency_kill_switch_engaged():
+            return _jsonrpc_error(
+                rpc_id,
+                -32000,
+                "emergency_kill_switch_engaged",
+                data={"tool": tool_name},
+            )
+        if os.getenv("CHIRIFY_MANAGED_POD", "").strip().lower() in {"true", "1", "yes", "on"}:
+            remote_ip = request.remote_addr
+            trusted_proxy = remote_ip is None or is_allowed_internal_ip(remote_ip)
+            proxy_secret = (os.getenv("CHIRIFY_INTERNAL_PROXY_SECRET") or "").strip()
+            if proxy_secret:
+                provided_proxy_secret = (request.headers.get("X-Chirify-Proxy-Secret") or "").strip()
+                trusted_proxy = trusted_proxy and (provided_proxy_secret == proxy_secret)
+
+            scheme = (request.scheme or "http").strip().lower()
+            if trusted_proxy and request.headers.get("X-Forwarded-Proto"):
+                scheme = request.headers.get("X-Forwarded-Proto", "http").split(",")[0].strip().lower()
+            elif request.is_secure:
+                scheme = "https"
+
+            endpoint_url = f"{scheme}://{request.host}{request.path}"
+            totp_header = (request.headers.get("X-Chirify-TOTP-Verified") or "").strip().lower()
+            totp_ok = trusted_proxy and totp_header in {"true", "1", "yes", "on"}
+            v1 = verify_remote_mcp_transport(
+                transport="streamable_http",
+                url=endpoint_url,
+                bearer_scopes=granted_scopes if granted_scopes is not None else [needed],
+                totp_verified=totp_ok,
+                tool_name=tool_name,
+            )
+            if not v1.allowed:
+                return _jsonrpc_error(
+                    rpc_id,
+                    -32000,
+                    v1.code,
+                    data={"reason": v1.reason, "tool": tool_name},
+                )
+
+            guard = _get_persistent_mcp_order_guard()
+            legs_to_check: list[dict[str, Any]] = []
+            if isinstance(arguments.get("orders"), list):
+                legs_to_check = [leg for leg in arguments["orders"] if isinstance(leg, dict)]
+            elif isinstance(arguments.get("legs"), list):
+                legs_to_check = [leg for leg in arguments["legs"] if isinstance(leg, dict)]
+            elif all(k in arguments for k in ("symbol", "exchange", "action", "quantity")):
+                legs_to_check = [arguments]
+            elif tool_name in {"place_options_order", "modify_order", "place_split_order"} and arguments.get("symbol"):
+                legs_to_check = [
+                    {
+                        "symbol": arguments.get("symbol"),
+                        "exchange": arguments.get("exchange") or "NSE",
+                        "action": arguments.get("action") or "BUY",
+                        "quantity": arguments.get("quantity") or 1,
+                        "product": arguments.get("product") or "CNC",
+                        "pricetype": arguments.get("pricetype") or arguments.get("price_type") or "MARKET",
+                        "price": arguments.get("price"),
+                        "trigger_price": arguments.get("trigger_price"),
+                        "ltp": arguments.get("ltp"),
+                    }
+                ]
+
+            for leg in legs_to_check:
+                try:
+                    qty = int(leg["quantity"])
+                except (KeyError, TypeError, ValueError):
+                    return _jsonrpc_error(
+                        rpc_id,
+                        -32000,
+                        "invalid_quantity",
+                        data={"reason": "Order quantity must be an integer.", "tool": tool_name},
+                    )
+                sym_val = str(leg.get("symbol") or "")
+                exch_val = str(leg.get("exchange") or arguments.get("exchange") or "NSE")
+                ref_ltp = leg.get("ltp") or arguments.get("ltp")
+                if ref_ltp is None:
+                    ref_ltp = _lookup_reference_ltp(sym_val, exch_val, None)
+                g3 = guard.validate_order(
+                    symbol=sym_val,
+                    exchange=exch_val,
+                    action=str(leg.get("action") or "BUY"),
+                    quantity=qty,
+                    product=str(leg.get("product") or arguments.get("product") or "CNC"),
+                    price_type=str(
+                        leg.get("pricetype") or leg.get("price_type") or "MARKET"
+                    ),
+                    price=leg.get("price"),
+                    trigger_price=leg.get("trigger_price"),
+                    ltp=ref_ltp,
+                )
+                if not g3.allowed:
+                    return _jsonrpc_error(
+                        rpc_id,
+                        -32000,
+                        g3.code,
+                        data={"reason": g3.reason, "tool": tool_name},
+                    )
 
     # Per-token-per-scope rate limit (security review finding C-2).
     # The dispatcher-level @limiter.limit on mcp_dispatch caps the

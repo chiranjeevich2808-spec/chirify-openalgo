@@ -119,6 +119,20 @@ def place_gtt_order_with_auth(
             ))
         return success, response, status_code
 
+    from services.chirify_live_gate import enforce_emergency_kill_switch_on_order
+
+    ks_refusal = enforce_emergency_kill_switch_on_order(API_TYPE)
+    if ks_refusal is not None:
+        _, error_response, status_code = ks_refusal
+        bus.publish(GTTFailedEvent(
+            mode="live", api_type=API_TYPE,
+            symbol=order_data.get("symbol", ""), exchange=order_data.get("exchange", ""),
+            trigger_type=order_data.get("trigger_type", ""),
+            error_message=error_response["message"],
+            request_data=order_request_data, response_data=error_response, api_key=api_key,
+        ))
+        return False, error_response, status_code
+
     # Capability gate: if the broker does not ship a gtt_api module, 501.
     broker_module = import_broker_gtt_module(broker)
     if broker_module is None:

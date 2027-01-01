@@ -198,6 +198,18 @@ def place_smart_order_with_auth(
 
         return success, response_data, status_code
 
+    from services.chirify_live_gate import enforce_emergency_kill_switch_on_order
+
+    ks_refusal = enforce_emergency_kill_switch_on_order("placesmartorder")
+    if ks_refusal is not None:
+        _, error_response, status_code = ks_refusal
+        bus.publish(OrderFailedEvent(
+            mode="live", api_type="placesmartorder",
+            request_data=order_request_data, response_data=error_response,
+            api_key=api_key, error_message=error_response["message"],
+        ))
+        return False, error_response, status_code
+
     # Live Mode - Proceed with actual order placement
     broker_module = import_broker_module(broker)
     if broker_module is None:

@@ -123,6 +123,20 @@ def modify_order_with_auth(
 
         return success, response, status_code
 
+    from services.chirify_live_gate import enforce_emergency_kill_switch_on_order
+
+    ks_refusal = enforce_emergency_kill_switch_on_order(API_TYPE)
+    if ks_refusal is not None:
+        _, error_response, status_code = ks_refusal
+        bus.publish(OrderModifyFailedEvent(
+            mode="live", api_type=API_TYPE,
+            symbol=order_data.get("symbol", ""), orderid=order_data.get("orderid", ""),
+            error_message=error_response["message"],
+            request_data=order_request_data, response_data=error_response,
+            api_key=original_data.get("apikey", ""),
+        ))
+        return False, error_response, status_code
+
     broker_module = import_broker_module(broker)
     if broker_module is None:
         error_response = {"status": "error", "message": "Broker-specific module not found"}
