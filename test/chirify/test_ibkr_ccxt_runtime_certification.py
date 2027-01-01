@@ -31,6 +31,8 @@ class _FakeIBKRWebClient:
         self.placed: list[dict[str, Any]] = []
 
     def request(self, method: str, path: str, *, params: Any = None, json_body: Any = None):
+        if method == "GET" and path == "/iserver/accounts":
+            return 200, {"accounts": ["DU7654321"], "selectedAccount": "DU7654321"}
         if method == "GET" and path == "/iserver/secdef/search":
             return 200, [{"conid": 265598, "symbol": "AAPL", "companyName": "Apple Inc."}]
         if method == "GET" and path == "/iserver/marketdata/snapshot":
@@ -38,10 +40,12 @@ class _FakeIBKRWebClient:
         if method == "GET" and path == "/iserver/marketdata/history":
             return 200, {"data": [{"t": 1735689600000, "o": 210.0, "h": 216.0, "l": 209.5, "c": 215.5, "v": 100000}]}
         if method == "GET" and "/positions/" in path:
+            assert "DU7654321" in path, f"Expected resolved account DU7654321, got {path}"
             if self.fail_positions:
                 return 503, {"error": "gateway unavailable"}
             return 200, [{"contractDesc": "AAPL", "position": 10.0, "avgCost": 200.0, "mktPrice": 215.5, "unrealizedPnl": 155.0}]
         if method == "POST" and path.endswith("/orders"):
+            assert "DU7654321" in path, f"Expected resolved account DU7654321, got {path}"
             self.placed.append(json_body)
             return 200, [{"order_id": "ib-ord-101"}]
         if method == "GET" and path == "/iserver/account/trades":

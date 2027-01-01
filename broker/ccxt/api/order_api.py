@@ -75,6 +75,17 @@ def prepare_ccxt_order_args(
     }
 
 
+def _resolve_exchange(auth: str, exchange_instance: Any | None = None) -> Any:
+    """Use supplied CCXT instance or lazily construct one from ``auth`` via ``create_ccxt_exchange_instance``."""
+    if exchange_instance is not None:
+        return exchange_instance
+    if not (auth or "").strip():
+        raise ValueError("CCXT exchange instance is required when auth token is empty.")
+    from broker.ccxt.api.auth_api import create_ccxt_exchange_instance
+
+    return create_ccxt_exchange_instance(auth)
+
+
 def place_order_api(
     data: Mapping[str, Any],
     auth: str,
@@ -84,15 +95,17 @@ def place_order_api(
 ) -> tuple[_RespShim, dict[str, Any], str | None]:
     """Place a spot, swap, or option order through a CCXT exchange instance."""
     try:
+        ex_inst = _resolve_exchange(auth, exchange_instance)
         resolved_market = market
-        if resolved_market is None and exchange_instance is not None and getattr(exchange_instance, "markets", None):
-            resolved_market = exchange_instance.markets.get(str(data.get("symbol") or "").upper())
+        if resolved_market is None and getattr(ex_inst, "markets", None):
+            resolved_market = ex_inst.markets.get(str(data.get("symbol") or "").upper())
+        if resolved_market is None and hasattr(ex_inst, "load_markets"):
+            markets = ex_inst.load_markets()
+            if isinstance(markets, Mapping):
+                resolved_market = markets.get(str(data.get("symbol") or "").upper())
 
         args = prepare_ccxt_order_args(data, market=resolved_market)
-        if exchange_instance is None:
-            return _RespShim(400), {"status": "error", "message": "CCXT exchange instance not initialized"}, None
-
-        res = exchange_instance.create_order(
+        res = ex_inst.create_order(
             args["symbol"],
             args["type"],
             args["side"],
@@ -115,10 +128,9 @@ def cancel_order(
     exchange_instance: Any | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Cancel an open CCXT order."""
-    if exchange_instance is None:
-        return {"status": "error", "message": "CCXT exchange instance not initialized"}, 400
     try:
-        exchange_instance.cancel_order(orderid, symbol)
+        ex_inst = _resolve_exchange(auth, exchange_instance)
+        ex_inst.cancel_order(orderid, symbol)
         return {"status": "success", "orderid": str(orderid)}, 200
     except Exception as exc:
         return {"status": "error", "message": str(exc)}, 400
@@ -132,11 +144,10 @@ def modify_order(
     market: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Edit an open CCXT order via ``edit_order``."""
-    if exchange_instance is None:
-        return {"status": "error", "message": "CCXT exchange instance not initialized"}, 400
     try:
+        ex_inst = _resolve_exchange(auth, exchange_instance)
         args = prepare_ccxt_order_args(data, market=market)
-        res = exchange_instance.edit_order(
+        res = ex_inst.edit_order(
             str(data.get("orderid")),
             args["symbol"],
             args["type"],
@@ -153,25 +164,35 @@ def modify_order(
 def cancel_all_orders_api(
     data: Mapping[str, Any], auth: str, *, exchange_instance: Any | None = None
 ) -> tuple[list[str], list[str]]:
-    if exchange_instance is None:
-        return [], ["uninitialized"]
+    try:
+        ex_inst = _resolve_exchange(auth, exchange_instance)
+    except Exception as exc:
+        return [], [str(exc)]
     symbol = data.get("symbol")
-    if hasattr(exchange_instance, "cancel_all_orders"):
-        exchange_instance.cancel_all_orders(symbol)
+    if hasattr(ex_inst, "cancel_all_orders"):
+        ex_inst.cancel_all_orders(symbol)
         return ["all"], []
     return [], []
 
 
 def get_order_book(auth: str, *, symbol: str | None = None, exchange_instance: Any | None = None) -> list[dict[str, Any]]:
-    if exchange_instance is None or not hasattr(exchange_instance, "fetch_open_orders"):
+    try:
+        ex_inst = _resolve_exchange(auth, exchange_instance)
+    except Exception:
         return []
-    return list(exchange_instance.fetch_open_orders(symbol))
+    if not hasattr(ex_inst, "fetch_open_orders"):
+        return []
+    return list(ex_inst.fetch_open_orders(symbol))
 
 
 def get_positions(auth: str, *, exchange_instance: Any | None = None) -> list[dict[str, Any]]:
-    if exchange_instance is None or not hasattr(exchange_instance, "fetch_positions"):
+    try:
+        ex_inst = _resolve_exchange(auth, exchange_instance)
+    except Exception:
         return []
-    return list(exchange_instance.fetch_positions())
+    if not hasattr(ex_inst, "fetch_positions"):
+        return []
+    return list(ex_inst.fetch_positions())
 
 
 def get_holdings(auth: str, **kwargs: Any) -> list[dict[str, Any]]:
@@ -181,15 +202,18 @@ def get_holdings(auth: str, **kwargs: Any) -> list[dict[str, Any]]:
 def close_all_positions(
     current_api_key: str, auth: str, *, exchange_instance: Any | None = None
 ) -> tuple[dict[str, Any], int]:
-    for pos in get_positions(auth, exchange_instance=exchange_instance):
+    try:
+        ex_inst = _resolve_exchange(auth, exchange_instance)
+    except Exception as exc:
+        return {"status": "error", "message": str(exc)}, 400
+    for pos in get_positions(auth, exchange_instance=ex_inst):
         contracts = float(pos.get("contracts") or 0)
         if contracts <= 0:
             continue
         side = "SELL" if str(pos.get("side") or "").lower() == "long" else "BUY"
-        if exchange_instance is not None:
-            exchange_instance.create_order(
-                pos["symbol"], "market", side.lower(), contracts, None, {"reduceOnly": True}
-            )
+        ex_inst.create_order(
+            pos["symbol"], "market", side.lower(), contracts, None, {"reduceOnly": True}
+        )
     return {"status": "success", "message": "All Open Positions SquaredOff"}, 200
 
 
@@ -199,9 +223,13 @@ cancel_all_order_api = cancel_all_orders_api
 def get_trade_book(
     auth: str, *, symbol: str | None = None, exchange_instance: Any | None = None
 ) -> list[dict[str, Any]]:
-    if exchange_instance is None or not hasattr(exchange_instance, "fetch_my_trades"):
+    try:
+        ex_inst = _resolve_exchange(auth, exchange_instance)
+    except Exception:
         return []
-    return list(exchange_instance.fetch_my_trades(symbol))
+    if not hasattr(ex_inst, "fetch_my_trades"):
+        return []
+    return list(ex_inst.fetch_my_trades(symbol))
 
 
 def get_open_position(
@@ -213,9 +241,10 @@ def get_open_position(
     exchange_instance: Any | None = None,
 ) -> float:
     """Return signed open position contracts for a symbol (fails closed if exchange unavailable)."""
-    if exchange_instance is None or not hasattr(exchange_instance, "fetch_positions"):
-        raise RuntimeError("CCXT exchange instance not initialized")
-    positions = exchange_instance.fetch_positions()
+    ex_inst = _resolve_exchange(auth, exchange_instance)
+    if not hasattr(ex_inst, "fetch_positions"):
+        raise RuntimeError("CCXT exchange instance does not implement fetch_positions")
+    positions = ex_inst.fetch_positions()
     target = tradingsymbol.strip().upper()
     for pos in positions or []:
         if str(pos.get("symbol") or "").strip().upper() == target:

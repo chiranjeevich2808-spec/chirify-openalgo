@@ -3810,17 +3810,49 @@ def qlib_rebalance_signals_endpoint():
                 403,
             )
 
+    needs_weight_sizing = any(
+        isinstance(item, dict) and item.get("target_qty") is None for item in raw_signals
+    )
     capital_allocation = body.get("capital_allocation")
     resolved_capital = float(capital_allocation) if capital_allocation is not None else 0.0
     if resolved_capital <= 0.0:
         if analyze_mode:
+            funds_err = False
+            funds_obj: Any = None
             try:
                 from services.sandbox_service import get_user_funds
 
-                funds = get_user_funds(username) or {}
-                resolved_capital = float(funds.get("availablecash") or 1_000_000.0)
-            except Exception:
-                resolved_capital = 1_000_000.0
+                funds_obj = get_user_funds(username)
+            except Exception as exc:
+                logger.warning(f"[InternalOps] Failed fetching sandbox funds for {username!r}: {exc}")
+                funds_err = True
+
+            if isinstance(funds_obj, dict) and funds_obj.get("availablecash") is not None:
+                resolved_capital = float(funds_obj["availablecash"])
+
+            if needs_weight_sizing:
+                if funds_err or not isinstance(funds_obj, dict):
+                    return (
+                        jsonify(
+                            {
+                                "status": "error",
+                                "code": "sandbox_funds_unavailable",
+                                "message": "Unable to fetch sandbox funds for weight-based rebalance sizing; aborting fail-closed.",
+                            }
+                        ),
+                        503,
+                    )
+                if resolved_capital <= 0.0:
+                    return (
+                        jsonify(
+                            {
+                                "status": "error",
+                                "code": "insufficient_sandbox_funds",
+                                "message": "Sandbox available cash is <= 0; refusing to compute rebalance buys.",
+                            }
+                        ),
+                        422,
+                    )
         else:
             from services import funds_service
 
@@ -3928,14 +3960,24 @@ def qlib_rebalance_signals_endpoint():
         if item.get("target_qty") is not None:
             tgt_qty = max(0, int(item["target_qty"]))
         else:
+            if px <= 0.0:
+                return (
+                    jsonify(
+                        {
+                            "status": "error",
+                            "code": "missing_reference_price",
+                            "message": f"No reference price or Historify LTP available for weight-based rebalance of {sym}.",
+                        }
+                    ),
+                    422,
+                )
             weight = max(0.0, float(item.get("weight") or 0.0))
-            eff_px = px if px > 0.0 else 1000.0
-            tgt_qty = max(0, int((resolved_capital * weight) // eff_px))
+            tgt_qty = max(0, int((resolved_capital * weight) // px))
         target_meta[sym] = {
             "symbol": sym,
             "exchange": exch,
             "product": prod,
-            "price": px if px > 0.0 else 1000.0,
+            "price": px if px > 0.0 else 0.0,
             "target_qty": tgt_qty,
         }
 

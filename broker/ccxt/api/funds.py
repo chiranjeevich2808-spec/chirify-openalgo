@@ -20,10 +20,15 @@ def get_margin_data(
     exchange_instance: Any | None = None,
 ) -> dict[str, str]:
     """Fetch CCXT ``fetch_balance()`` and return OpenAlgo standard margin fields."""
-    if exchange_instance is None or not hasattr(exchange_instance, "fetch_balance"):
-        return dict(DEFAULT_MARGIN_RESPONSE)
     try:
-        bal = exchange_instance.fetch_balance()
+        ex_inst = exchange_instance
+        if ex_inst is None and (auth_token or "").strip():
+            from broker.ccxt.api.auth_api import create_ccxt_exchange_instance
+
+            ex_inst = create_ccxt_exchange_instance(auth_token)
+        if ex_inst is None or not hasattr(ex_inst, "fetch_balance"):
+            return dict(DEFAULT_MARGIN_RESPONSE)
+        bal = ex_inst.fetch_balance()
         free = float((bal.get("free") or {}).get(quote_currency, 0.0) or 0.0)
         used = float((bal.get("used") or {}).get(quote_currency, 0.0) or 0.0)
         total = float((bal.get("total") or {}).get(quote_currency, 0.0) or 0.0)

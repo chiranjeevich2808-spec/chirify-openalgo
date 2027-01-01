@@ -523,6 +523,15 @@ def generate_institutional_ohlcv(
 # =============================================================================
 
 
+def _is_managed_production_pod(env: Mapping[str, str] | None = None) -> bool:
+    source = env if env is not None else os.environ
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    managed = str(source.get("CHIRIFY_MANAGED_POD") or "").strip().lower() in _TRUTHY
+    chirify_env = str(source.get("CHIRIFY_ENV") or "").strip().lower()
+    return managed or chirify_env in {"production", "prod", "staging"}
+
+
 def _resolve_seed_mode(seed_mode: str | None = None, env: Mapping[str, str] | None = None) -> str:
     source = env if env is not None else os.environ
     if seed_mode and seed_mode.strip():
@@ -532,6 +541,8 @@ def _resolve_seed_mode(seed_mode: str | None = None, env: Mapping[str, str] | No
         return env_mode
     if os.environ.get("PYTEST_CURRENT_TEST"):
         return "synthetic"
+    if _is_managed_production_pod(source):
+        return "online"
     return "auto"
 
 
@@ -543,11 +554,16 @@ def seed_historify_market_data(
     intraday_bars: int = 390,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Idempotently seed DuckDB 1.5.5 Historify tables with 49 multi-asset symbols."""
+    """Idempotently seed DuckDB 1.5.5 Historify tables with 80 multi-asset symbols."""
     from database import historify_db
 
-    mode = _resolve_seed_mode(seed_mode, env)
+    source = env if env is not None else os.environ
+    mode = _resolve_seed_mode(seed_mode, source)
     use_online = mode in ("auto", "online")
+    allow_synthetic_env = str(source.get("CHIRIFY_ALLOW_SYNTHETIC_SEED") or "").strip().lower() in _TRUTHY
+    allow_synthetic_fallback = (mode == "synthetic") or (
+        mode == "auto" and (not _is_managed_production_pod(source) or allow_synthetic_env)
+    )
 
     historify_db.init_database()
 
@@ -647,6 +663,7 @@ def seed_historify_market_data(
     intraday_seeded = 0
     online_hits = 0
     synthetic_hits = 0
+    skipped_unavailable = 0
     latest_spot_map: dict[tuple[str, str], float] = dict(existing_last_close)
     latest_ts_map: dict[tuple[str, str], int] = {}
 
@@ -655,7 +672,7 @@ def seed_historify_market_data(
         df_d = online_daily_map.get(key)
         if df_d is not None and not df_d.empty:
             online_hits += 1
-        else:
+        elif allow_synthetic_fallback:
             synthetic_hits += 1
             df_d = generate_institutional_ohlcv(
                 inst,
@@ -664,6 +681,12 @@ def seed_historify_market_data(
                 market_factors=mkt_factors_d,
                 sector_factors=sec_factors_d,
             )
+        else:
+            skipped_unavailable += 1
+            logger.warning(
+                f"[SandboxSeed] Online Historify daily seed unavailable for {inst.exchange}:{inst.symbol}; skipping synthetic fallback."
+            )
+            continue
         historify_db.upsert_market_data(df_d, inst.symbol, inst.exchange, "D")
         latest_spot_map[key] = float(df_d["close"].iloc[-1])
         latest_ts_map[key] = int(df_d["timestamp"].iloc[-1])
@@ -682,7 +705,7 @@ def seed_historify_market_data(
                     df_1m[col] = (df_1m[col] * scale).round(4)
                 df_1m["high"] = df_1m[["high", "open", "close"]].max(axis=1)
                 df_1m["low"] = df_1m[["low", "open", "close"]].min(axis=1)
-        else:
+        elif allow_synthetic_fallback:
             synthetic_hits += 1
             df_1m = generate_institutional_ohlcv(
                 inst,
@@ -693,10 +716,16 @@ def seed_historify_market_data(
                 anchor_final_close=daily_close,
                 end_epoch=latest_ts_map.get(key),
             )
+        else:
+            skipped_unavailable += 1
+            logger.warning(
+                f"[SandboxSeed] Online Historify intraday seed unavailable for {inst.exchange}:{inst.symbol}; skipping synthetic fallback."
+            )
+            continue
         historify_db.upsert_market_data(df_1m, inst.symbol, inst.exchange, "1m")
         intraday_seeded += 1
 
-    # Populate watchlist & symbol_metadata idempotently for all 49 core instruments
+    # Populate watchlist & symbol_metadata idempotently for all 80 core instruments
     watchlist_payload = [
         {"symbol": inst.symbol, "exchange": inst.exchange, "display_name": inst.name}
         for inst in CORE_UNIVERSE
@@ -739,6 +768,7 @@ def seed_historify_market_data(
         "intraday_seeded": intraday_seeded,
         "online_series": online_hits,
         "synthetic_series": synthetic_hits,
+        "skipped_unavailable": skipped_unavailable,
         "latest_spots": {f"{ex}:{sym}": px for (sym, ex), px in latest_spot_map.items()},
         "db_path": historify_db.get_db_path(),
     }

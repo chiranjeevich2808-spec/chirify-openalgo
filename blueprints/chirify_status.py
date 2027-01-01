@@ -367,8 +367,19 @@ def pod_readyz():
 
 @chirify_probes_bp.route("/metrics", methods=["GET"])
 def pod_prometheus_metrics():
-    """Unauthenticated Prometheus OpenMetrics 0.0.4 scrape endpoint (`GET /metrics`)."""
+    """Cluster-internal Prometheus OpenMetrics 0.0.4 scrape endpoint (`GET /metrics`)."""
     managed = is_managed_pod()
+    if managed and request.remote_addr and not is_allowed_internal_ip(request.remote_addr):
+        return (
+            jsonify(
+                {
+                    "status": "error",
+                    "code": "forbidden_ip",
+                    "message": "Pod /metrics scraping is restricted to cluster/private networks.",
+                }
+            ),
+            403,
+        )
     analyze_mode_val = 1 if _read_analyze_mode_safe(default_sandbox=managed) else 0
     kill_switch_val = 1 if chirify_live_gate.is_emergency_kill_switch_engaged() else 0
 

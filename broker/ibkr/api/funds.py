@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from broker.ibkr.api.oauth_web_api import IBKROAuthWebClient
+from broker.ibkr.api.order_api import resolve_ibkr_account_id
 from utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -37,9 +38,9 @@ def get_margin_data(
     web_client: IBKROAuthWebClient | None = None,
 ) -> dict[str, str]:
     """Fetch IBKR ``/portfolio/{accountId}/summary`` and format as OpenAlgo margin."""
-    acct = (account_id or os.getenv("IBKR_ACCOUNT_ID") or "DU000000").strip()
     try:
-        client = web_client or IBKROAuthWebClient(auth_token, owner_id=f"funds_{acct}")
+        client = web_client or IBKROAuthWebClient(auth_token, owner_id="ibkr_funds")
+        acct = resolve_ibkr_account_id(auth_token, account_id=account_id, web_client=client)
         status_code, summary = client.request("GET", f"/portfolio/{acct}/summary")
         if status_code != 200 or not isinstance(summary, Mapping):
             return dict(DEFAULT_MARGIN_RESPONSE)

@@ -79,6 +79,53 @@ def transform_ibkr_order(data: Mapping[str, Any], account_id: str) -> dict[str, 
     return {"orders": [ticket]}
 
 
+def resolve_ibkr_account_id(
+    auth: str,
+    *,
+    account_id: str | None = None,
+    web_client: IBKROAuthWebClient | None = None,
+) -> str:
+    """Resolve IBKR account ID from explicit arg, ``IBKR_ACCOUNT_ID``, or ``/iserver/accounts`` (fail-closed)."""
+    explicit = (account_id or "").strip()
+    if explicit:
+        return explicit
+    env_acct = (os.getenv("IBKR_ACCOUNT_ID") or "").strip()
+    if env_acct:
+        return env_acct
+    client = web_client or IBKROAuthWebClient(auth, owner_id="account_lookup")
+    cached = getattr(client, "_chirify_resolved_account_id", None)
+    if isinstance(cached, str) and cached.strip():
+        return cached.strip()
+
+    for endpoint in ("/iserver/accounts", "/portfolio/accounts"):
+        status_code, resp = client.request("GET", endpoint)
+        if status_code != 200:
+            continue
+        candidate = ""
+        if isinstance(resp, Mapping):
+            selected = str(resp.get("selectedAccount") or "").strip()
+            accounts_list = resp.get("accounts")
+            if selected:
+                candidate = selected
+            elif isinstance(accounts_list, list) and accounts_list:
+                candidate = str(accounts_list[0] or "").strip()
+        elif isinstance(resp, list) and resp:
+            first = resp[0]
+            if isinstance(first, Mapping):
+                candidate = str(first.get("id") or first.get("accountId") or "").strip()
+            elif isinstance(first, str):
+                candidate = first.strip()
+        if candidate:
+            with_attr = getattr(client, "__dict__", None)
+            if isinstance(with_attr, dict):
+                client._chirify_resolved_account_id = candidate  # type: ignore[attr-defined]
+            return candidate
+
+    raise ValueError(
+        "Unable to resolve IBKR account ID via explicit parameter, IBKR_ACCOUNT_ID env, or /iserver/accounts."
+    )
+
+
 def place_order_api(
     data: Mapping[str, Any],
     auth: str,
@@ -87,10 +134,10 @@ def place_order_api(
     web_client: IBKROAuthWebClient | None = None,
 ) -> tuple[_RespShim, dict[str, Any], str | None]:
     """Place an order via IBKR Web API ``POST /iserver/account/{accountId}/orders``."""
-    acct = (account_id or os.getenv("IBKR_ACCOUNT_ID") or "DU000000").strip()
     try:
+        client = web_client or IBKROAuthWebClient(auth, owner_id="ibkr_order")
+        acct = resolve_ibkr_account_id(auth, account_id=account_id, web_client=client)
         payload = transform_ibkr_order(data, acct)
-        client = web_client or IBKROAuthWebClient(auth, owner_id=f"order_{acct}")
         status_code, resp = client.request(
             "POST", f"/iserver/account/{acct}/orders", json_body=payload
         )
@@ -121,12 +168,15 @@ def modify_order(
     web_client: IBKROAuthWebClient | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Modify an open IBKR order."""
-    acct = (account_id or os.getenv("IBKR_ACCOUNT_ID") or "DU000000").strip()
     order_id = str(data.get("orderid") or "").strip()
     if not order_id:
         return {"status": "error", "message": "orderid is required"}, 400
-    payload = transform_ibkr_order(data, acct)["orders"][0]
-    client = web_client or IBKROAuthWebClient(auth, owner_id=f"order_{acct}")
+    try:
+        client = web_client or IBKROAuthWebClient(auth, owner_id="ibkr_order")
+        acct = resolve_ibkr_account_id(auth, account_id=account_id, web_client=client)
+        payload = transform_ibkr_order(data, acct)["orders"][0]
+    except Exception as exc:
+        return {"status": "error", "message": str(exc)}, 400
     status_code, resp = client.request(
         "POST", f"/iserver/account/{acct}/order/{order_id}", json_body=payload
     )
@@ -143,8 +193,11 @@ def cancel_order(
     web_client: IBKROAuthWebClient | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Cancel an open IBKR order via ``DELETE /iserver/account/{accountId}/order/{orderId}``."""
-    acct = (account_id or os.getenv("IBKR_ACCOUNT_ID") or "DU000000").strip()
-    client = web_client or IBKROAuthWebClient(auth, owner_id=f"order_{acct}")
+    try:
+        client = web_client or IBKROAuthWebClient(auth, owner_id="ibkr_order")
+        acct = resolve_ibkr_account_id(auth, account_id=account_id, web_client=client)
+    except Exception as exc:
+        return {"status": "error", "message": str(exc)}, 400
     status_code, resp = client.request("DELETE", f"/iserver/account/{acct}/order/{orderid}")
     if status_code == 200:
         return {"status": "success", "orderid": str(orderid)}, 200
@@ -185,8 +238,11 @@ def get_positions(
     web_client: IBKROAuthWebClient | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch open portfolio positions."""
-    acct = (account_id or os.getenv("IBKR_ACCOUNT_ID") or "DU000000").strip()
-    client = web_client or IBKROAuthWebClient(auth, owner_id=f"pos_{acct}")
+    client = web_client or IBKROAuthWebClient(auth, owner_id="ibkr_positions")
+    try:
+        acct = resolve_ibkr_account_id(auth, account_id=account_id, web_client=client)
+    except Exception:
+        return []
     status_code, resp = client.request("GET", f"/portfolio/{acct}/positions/0")
     return resp if status_code == 200 and isinstance(resp, list) else []
 
@@ -240,8 +296,8 @@ def get_open_position(
     web_client: IBKROAuthWebClient | None = None,
 ) -> float:
     """Return signed open position quantity for a symbol (raises on read failure so smart orders fail closed)."""
-    acct = (account_id or os.getenv("IBKR_ACCOUNT_ID") or "DU000000").strip()
-    client = web_client or IBKROAuthWebClient(auth, owner_id=f"pos_{acct}")
+    client = web_client or IBKROAuthWebClient(auth, owner_id="ibkr_positions")
+    acct = resolve_ibkr_account_id(auth, account_id=account_id, web_client=client)
     status_code, resp = client.request("GET", f"/portfolio/{acct}/positions/0")
     if status_code != 200 or not isinstance(resp, list):
         raise RuntimeError(f"IBKR position read failed (HTTP {status_code})")
