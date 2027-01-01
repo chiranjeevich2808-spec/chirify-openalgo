@@ -249,3 +249,114 @@ def test_mcp_http_rejects_untrusted_proxy_headers_and_checks_basket_legs(
             granted_scopes=["write:orders"],
         )
         assert resp_basket.get_json()["error"]["message"] == "invalid_symbol"
+
+
+def test_basket_order_schema_accepts_priority_and_executes_sell_first_in_analyze_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from restx_api.schemas import BasketOrderSchema
+    from services import sandbox_service
+
+    monkeypatch.setenv("LOG_DIR", str(tmp_path))
+    chirify_live_gate.persist_emergency_kill_switch(False)
+
+    schema = BasketOrderSchema()
+    loaded = schema.load(
+        {
+            "apikey": "k-basket-1",
+            "strategy": "QlibRebalance",
+            "preserve_order": True,
+            "order_priority": "SELL_FIRST",
+            "orders": [
+                {
+                    "symbol": "RELIANCE",
+                    "exchange": "NSE",
+                    "action": "BUY",
+                    "quantity": "2",
+                    "pricetype": "MARKET",
+                    "product": "CNC",
+                    "price": "0",
+                    "trigger_price": "0",
+                },
+                {
+                    "symbol": "TCS",
+                    "exchange": "NSE",
+                    "action": "SELL",
+                    "quantity": "1",
+                    "pricetype": "MARKET",
+                    "product": "CNC",
+                    "price": "0",
+                    "trigger_price": "0",
+                },
+            ],
+        }
+    )
+    assert loaded["preserve_order"] is True
+    assert loaded["order_priority"] == "sell_first"
+
+    execution_actions: list[tuple[str, str]] = []
+    monkeypatch.setattr(basket_order_service, "get_analyze_mode", lambda: True)
+    monkeypatch.setattr(basket_order_service, "validate_order", lambda _o: (True, None))
+    monkeypatch.setattr(basket_order_service.bus, "publish", lambda *_a, **_kw: None)
+
+    def _fake_sandbox(order_data, _api_key, _meta, prefetched_quote=None):
+        execution_actions.append((order_data["action"], order_data["symbol"]))
+        return True, {"status": "success", "orderid": f"sb-{order_data['symbol']}"}, 200
+
+    monkeypatch.setattr(sandbox_service, "sandbox_place_order", _fake_sandbox)
+
+    ok, resp, code = basket_order_service.process_basket_order_with_auth(
+        loaded, "tok", "zerodha", loaded
+    )
+    assert ok is True and code == 200
+    assert resp["mode"] == "analyze"
+    assert execution_actions == [("SELL", "TCS"), ("BUY", "RELIANCE")]
+
+
+def test_chirify_sandbox_order_api_normalizes_pricetype_for_live_mode(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from broker.chirify_sandbox.api import order_api
+
+    seen_calls: list[dict[str, object]] = []
+
+    class _FakeOrderManager:
+        def __init__(self, user_id: str) -> None:
+            self.user_id = user_id
+
+        def place_order(self, data):
+            seen_calls.append({"op": "place", "user_id": self.user_id, "data": dict(data)})
+            return True, {"status": "success", "orderid": "sb-live-001"}, 200
+
+        def modify_order(self, orderid, data):
+            seen_calls.append(
+                {"op": "modify", "user_id": self.user_id, "orderid": orderid, "data": dict(data)}
+            )
+            return True, {"status": "success", "orderid": orderid}, 200
+
+    monkeypatch.setattr(order_api, "_resolve_user_id", lambda: "chirify_admin")
+    monkeypatch.setattr(order_api, "OrderManager", _FakeOrderManager)
+
+    res, resp, order_id = order_api.place_order_api(
+        {
+            "symbol": "RELIANCE",
+            "exchange": "NSE",
+            "action": "BUY",
+            "quantity": 1,
+            "pricetype": "MARKET",
+            "product": "CNC",
+        },
+        auth="sandbox_auth",
+    )
+    assert res.status == 200
+    assert order_id == "sb-live-001"
+    assert seen_calls[0]["data"]["price_type"] == "MARKET"
+    assert seen_calls[0]["data"]["strategy"] == ""
+
+    mod_resp, mod_code = order_api.modify_order(
+        {"order_id": "sb-live-001", "pricetype": "LIMIT", "price": "1405"}
+    )
+    assert mod_code == 200
+    assert mod_resp["orderid"] == "sb-live-001"
+    assert seen_calls[1]["orderid"] == "sb-live-001"
+    assert seen_calls[1]["data"]["price_type"] == "LIMIT"

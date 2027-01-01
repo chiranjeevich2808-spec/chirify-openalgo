@@ -162,6 +162,12 @@ class BasketOrderItemSchema(Schema):
 class BasketOrderSchema(Schema):
     apikey = fields.Str(required=True, validate=validate.Length(min=1, max=256))
     strategy = fields.Str(required=True)
+    preserve_order = fields.Bool(missing=False, allow_none=True)
+    order_priority = fields.Str(
+        missing=None,
+        allow_none=True,
+        validate=validate.OneOf(["sell_first", "buy_first", "preserve"]),
+    )
     # min=1 matches every other collection endpoint - multiquotes and
     # multioptiongreeks symbols, optionsmultiorder legs, margin positions.
     # Without it an empty list validated, the service iterated nothing and
@@ -174,6 +180,13 @@ class BasketOrderSchema(Schema):
         required=True,
         validate=validate.Length(min=1, error="Orders must contain at least 1 item."),
     )  # List of order details
+
+    @pre_load
+    def normalize_ordering_fields(self, data, **kwargs):
+        if isinstance(data, dict) and isinstance(data.get("order_priority"), str):
+            data = dict(data)
+            data["order_priority"] = data["order_priority"].strip().lower() or None
+        return data
 
 
 class SplitOrderSchema(Schema):

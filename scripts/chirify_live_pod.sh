@@ -66,14 +66,15 @@ export LATENCY_DATABASE_URL="${LATENCY_DATABASE_URL:-sqlite:///$RUNTIME/latency.
 export LOGS_DATABASE_URL="${LOGS_DATABASE_URL:-sqlite:///$RUNTIME/logs.db}"
 export HEALTH_DATABASE_URL="${HEALTH_DATABASE_URL:-sqlite:///$RUNTIME/health.db}"
 
-export HOST_SERVER="http://127.0.0.1:5000"
-export FLASK_HOST_IP="127.0.0.1" FLASK_PORT="5000" FLASK_DEBUG="False" FLASK_ENV="production"
-export WEBSOCKET_HOST="127.0.0.1" WEBSOCKET_PORT="8765" WEBSOCKET_URL="ws://127.0.0.1:8765"
+export FLASK_HOST_IP="${FLASK_HOST_IP:-127.0.0.1}" FLASK_PORT="${FLASK_PORT:-5000}" FLASK_DEBUG="False" FLASK_ENV="production"
+export HOST_SERVER="${HOST_SERVER:-http://${FLASK_HOST_IP}:${FLASK_PORT}}"
+export WEBSOCKET_HOST="${WEBSOCKET_HOST:-127.0.0.1}" WEBSOCKET_PORT="${WEBSOCKET_PORT:-8765}"
+export WEBSOCKET_URL="${WEBSOCKET_URL:-ws://${WEBSOCKET_HOST}:${WEBSOCKET_PORT}}"
 export WEBSOCKET_PROXY_MODE="${WEBSOCKET_PROXY_MODE:-thread}"
-export ZMQ_HOST="127.0.0.1" ZMQ_PORT="5555"
+export ZMQ_HOST="${ZMQ_HOST:-127.0.0.1}" ZMQ_PORT="${ZMQ_PORT:-5555}"
 export WS_PING_INTERVAL=20 WS_PING_TIMEOUT=20
-export LOG_DIR="$RUNTIME/logs" LOG_TO_FILE=False LOG_COLORS=False
-export CORS_ALLOWED_ORIGINS="http://127.0.0.1:5000,http://127.0.0.1:5173,http://localhost:5173"
+export LOG_DIR="${LOG_DIR:-$RUNTIME/logs}" LOG_TO_FILE=False LOG_COLORS=False
+export CORS_ALLOWED_ORIGINS="${CORS_ALLOWED_ORIGINS:-http://${FLASK_HOST_IP}:${FLASK_PORT},http://127.0.0.1:5173,http://localhost:5173}"
 export VALID_BROKERS="${VALID_BROKERS:-fivepaisa,fivepaisaxts,aliceblue,angel,arrow,compositedge,dhan,dhan_sandbox,definedge,deltaexchange,firstock,flattrade,fyers,groww,hdfcsecurities,hdfcsky,ibulls,iifl,iiflcapital,indmoney,jainamxts,kotak,motilal,mstock,nubra,nuvama,paytm,pocketful,rmoney,rupeezy,sahi,samco,shoonya,tradejini,tradesmart,upstox,wisdom,zebu,zerodha,alpaca,ibkr,ccxt}"
 export MCP_HTTP_ENABLED="${MCP_HTTP_ENABLED:-False}"
 export PYTHONUNBUFFERED=1 PYTHONPATH="$REPO_DIR"

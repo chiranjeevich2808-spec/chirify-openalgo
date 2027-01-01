@@ -216,25 +216,25 @@ def process_basket_order_with_auth(
 
         preserve_order = bool(basket_data.get("preserve_order"))
         order_priority = str(basket_data.get("order_priority") or "").strip().lower()
-        if preserve_order:
+        buy_orders = [
+            order for order in basket_data["orders"] if order.get("action", "").upper() == "BUY"
+        ]
+        sell_orders = [
+            order for order in basket_data["orders"] if order.get("action", "").upper() == "SELL"
+        ]
+        other_orders = [
+            order
+            for order in basket_data["orders"]
+            if order.get("action", "").upper() not in ("BUY", "SELL")
+        ]
+        if order_priority == "sell_first":
+            sorted_orders = sell_orders + buy_orders + other_orders
+        elif order_priority == "buy_first":
+            sorted_orders = buy_orders + sell_orders + other_orders
+        elif preserve_order or order_priority == "preserve":
             sorted_orders = list(basket_data["orders"])
         else:
-            buy_orders = [
-                order for order in basket_data["orders"] if order.get("action", "").upper() == "BUY"
-            ]
-            sell_orders = [
-                order for order in basket_data["orders"] if order.get("action", "").upper() == "SELL"
-            ]
-            other_orders = [
-                order
-                for order in basket_data["orders"]
-                if order.get("action", "").upper() not in ("BUY", "SELL")
-            ]
-            sorted_orders = (
-                sell_orders + buy_orders + other_orders
-                if order_priority == "sell_first"
-                else buy_orders + sell_orders + other_orders
-            )
+            sorted_orders = buy_orders + sell_orders + other_orders
 
         # Pre-fetch all quotes in a single multiquotes call instead of
         # N individual REST calls (one per order). This reduces basket
@@ -369,25 +369,25 @@ def process_basket_order_with_auth(
 
     preserve_order = bool(basket_data.get("preserve_order"))
     order_priority = str(basket_data.get("order_priority") or "").strip().lower()
-    if preserve_order:
+    buy_orders = [
+        order for order in basket_data["orders"] if order.get("action", "").upper() == "BUY"
+    ]
+    sell_orders = [
+        order for order in basket_data["orders"] if order.get("action", "").upper() == "SELL"
+    ]
+    other_orders = [
+        order
+        for order in basket_data["orders"]
+        if order.get("action", "").upper() not in ("BUY", "SELL")
+    ]
+    if order_priority == "sell_first":
+        sorted_orders = sell_orders + buy_orders + other_orders
+    elif order_priority == "buy_first":
+        sorted_orders = buy_orders + sell_orders + other_orders
+    elif preserve_order or order_priority == "preserve":
         sorted_orders = list(basket_data["orders"])
     else:
-        buy_orders = [
-            order for order in basket_data["orders"] if order.get("action", "").upper() == "BUY"
-        ]
-        sell_orders = [
-            order for order in basket_data["orders"] if order.get("action", "").upper() == "SELL"
-        ]
-        other_orders = [
-            order
-            for order in basket_data["orders"]
-            if order.get("action", "").upper() not in ("BUY", "SELL")
-        ]
-        sorted_orders = (
-            sell_orders + buy_orders + other_orders
-            if order_priority == "sell_first"
-            else buy_orders + sell_orders + other_orders
-        )
+        sorted_orders = buy_orders + sell_orders + other_orders
 
     total_orders = len(sorted_orders)
 

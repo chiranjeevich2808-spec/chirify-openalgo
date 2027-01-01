@@ -51,9 +51,18 @@ def get_holdings(auth: str = "") -> dict[str, Any]:
     return resp
 
 
+def _normalize_sandbox_order_payload(data: dict[str, Any] | None) -> dict[str, Any]:
+    normalized = dict(data or {})
+    if not normalized.get("price_type"):
+        normalized["price_type"] = normalized.get("pricetype") or "MARKET"
+    if "strategy" not in normalized or normalized.get("strategy") is None:
+        normalized["strategy"] = ""
+    return normalized
+
+
 def place_order_api(data: dict[str, Any], auth: str = "") -> tuple[SimpleNamespace, dict[str, Any], str | None]:
     om = OrderManager(_resolve_user_id())
-    _, resp, code = om.place_order(data)
+    _, resp, code = om.place_order(_normalize_sandbox_order_payload(data))
     return SimpleNamespace(status=code, status_code=code), resp, resp.get("orderid")
 
 
@@ -63,8 +72,9 @@ def place_smartorder_api(data: dict[str, Any], auth: str = "") -> tuple[SimpleNa
 
 def modify_order(data: dict[str, Any], auth: str = "") -> tuple[dict[str, Any], int]:
     om = OrderManager(_resolve_user_id())
-    orderid = str((data or {}).get("orderid") or "")
-    _, resp, code = om.modify_order(orderid, data)
+    normalized = _normalize_sandbox_order_payload(data)
+    orderid = str(normalized.get("orderid") or normalized.get("order_id") or "")
+    _, resp, code = om.modify_order(orderid, normalized)
     return resp, code
 
 

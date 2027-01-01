@@ -85,9 +85,9 @@ class CoreInstrument:
     flagship_intraday: bool = False
 
 
-# 49 Core Multi-Asset Instruments: 22 NSE + 2 NSE_INDEX + 15 US_EQUITY + 10 CRYPTO
+# 80 Core Multi-Asset Instruments: 50 NIFTY50 NSE + 5 Indices + 15 US_EQUITY + 10 CRYPTO
 CORE_UNIVERSE: tuple[CoreInstrument, ...] = (
-    # --- 22 NIFTY50 NSE Equities ---
+    # --- 50 NIFTY50 NSE Equities ---
     CoreInstrument("RELIANCE", "NSE", "Reliance Industries", "RELIANCE.NS", 1380.0, "ENERGY", "EQ", 1, 0.05, 9_500_000, 0.78, 0.35, 0.23, True),
     CoreInstrument("TCS", "NSE", "Tata Consultancy Services", "TCS.NS", 4120.0, "IT", "EQ", 1, 0.05, 2_800_000, 0.65, 0.48, 0.21, True),
     CoreInstrument("HDFCBANK", "NSE", "HDFC Bank", "HDFCBANK.NS", 1740.0, "BANKING", "EQ", 1, 0.05, 14_200_000, 0.82, 0.42, 0.22, True),
@@ -110,6 +110,34 @@ CORE_UNIVERSE: tuple[CoreInstrument, ...] = (
     CoreInstrument("NTPC", "NSE", "NTPC Limited", "NTPC.NS", 395.0, "ENERGY", "EQ", 1, 0.05, 15_500_000, 0.71, 0.38, 0.26, False),
     CoreInstrument("ONGC", "NSE", "Oil & Natural Gas Corp", "ONGC.NS", 275.0, "ENERGY", "EQ", 1, 0.05, 18_200_000, 0.72, 0.42, 0.29, False),
     CoreInstrument("TATASTEEL", "NSE", "Tata Steel", "TATASTEEL.NS", 152.0, "METALS", "EQ", 1, 0.05, 34_000_000, 0.83, 0.35, 0.31, False),
+    CoreInstrument("ADANIENT", "NSE", "Adani Enterprises", "ADANIENT.NS", 2680.0, "INFRA", "EQ", 1, 0.05, 2_100_000, 0.86, 0.34, 0.34, False),
+    CoreInstrument("ADANIPORTS", "NSE", "Adani Ports & SEZ", "ADANIPORTS.NS", 1290.0, "INFRA", "EQ", 1, 0.05, 3_400_000, 0.82, 0.33, 0.29, False),
+    CoreInstrument("APOLLOHOSP", "NSE", "Apollo Hospitals", "APOLLOHOSP.NS", 6950.0, "PHARMA", "EQ", 1, 0.05, 650_000, 0.58, 0.37, 0.24, False),
+    CoreInstrument("BAJAJ-AUTO", "NSE", "Bajaj Auto", "BAJAJ-AUTO.NS", 9240.0, "AUTO", "EQ", 1, 0.05, 580_000, 0.64, 0.33, 0.23, False),
+    CoreInstrument("BAJAJFINSV", "NSE", "Bajaj Finserv", "BAJAJFINSV.NS", 1740.0, "BANKING", "EQ", 1, 0.05, 1_900_000, 0.83, 0.42, 0.27, False),
+    CoreInstrument("BEL", "NSE", "Bharat Electronics", "BEL.NS", 295.0, "INFRA", "EQ", 1, 0.05, 18_500_000, 0.74, 0.35, 0.28, False),
+    CoreInstrument("BPCL", "NSE", "Bharat Petroleum Corp", "BPCL.NS", 310.0, "ENERGY", "EQ", 1, 0.05, 9_600_000, 0.68, 0.39, 0.27, False),
+    CoreInstrument("BRITANNIA", "NSE", "Britannia Industries", "BRITANNIA.NS", 5180.0, "CONSUMER", "EQ", 1, 0.05, 420_000, 0.50, 0.35, 0.20, False),
+    CoreInstrument("CIPLA", "NSE", "Cipla Limited", "CIPLA.NS", 1495.0, "PHARMA", "EQ", 1, 0.05, 1_850_000, 0.49, 0.39, 0.22, False),
+    CoreInstrument("COALINDIA", "NSE", "Coal India Limited", "COALINDIA.NS", 425.0, "ENERGY", "EQ", 1, 0.05, 11_200_000, 0.66, 0.38, 0.25, False),
+    CoreInstrument("DRREDDY", "NSE", "Dr Reddys Laboratories", "DRREDDY.NS", 1280.0, "PHARMA", "EQ", 1, 0.05, 1_450_000, 0.51, 0.41, 0.22, False),
+    CoreInstrument("EICHERMOT", "NSE", "Eicher Motors", "EICHERMOT.NS", 4980.0, "AUTO", "EQ", 1, 0.05, 620_000, 0.68, 0.35, 0.24, False),
+    CoreInstrument("GRASIM", "NSE", "Grasim Industries", "GRASIM.NS", 2640.0, "METALS", "EQ", 1, 0.05, 950_000, 0.77, 0.34, 0.24, False),
+    CoreInstrument("HDFCLIFE", "NSE", "HDFC Life Insurance", "HDFCLIFE.NS", 645.0, "BANKING", "EQ", 1, 0.05, 3_200_000, 0.70, 0.40, 0.24, False),
+    CoreInstrument("HEROMOTOCO", "NSE", "Hero MotoCorp", "HEROMOTOCO.NS", 4480.0, "AUTO", "EQ", 1, 0.05, 590_000, 0.63, 0.34, 0.25, False),
+    CoreInstrument("HINDALCO", "NSE", "Hindalco Industries", "HINDALCO.NS", 645.0, "METALS", "EQ", 1, 0.05, 5_600_000, 0.80, 0.33, 0.28, False),
+    CoreInstrument("INDUSINDBK", "NSE", "IndusInd Bank", "INDUSINDBK.NS", 1040.0, "BANKING", "EQ", 1, 0.05, 6_400_000, 0.79, 0.44, 0.32, False),
+    CoreInstrument("JSWSTEEL", "NSE", "JSW Steel", "JSWSTEEL.NS", 965.0, "METALS", "EQ", 1, 0.05, 3_100_000, 0.81, 0.34, 0.26, False),
+    CoreInstrument("M&M", "NSE", "Mahindra & Mahindra", "M&M.NS", 2960.0, "AUTO", "EQ", 1, 0.05, 2_800_000, 0.73, 0.35, 0.25, False),
+    CoreInstrument("NESTLEIND", "NSE", "Nestle India", "NESTLEIND.NS", 2310.0, "CONSUMER", "EQ", 1, 0.05, 980_000, 0.47, 0.36, 0.19, False),
+    CoreInstrument("POWERGRID", "NSE", "Power Grid Corp", "POWERGRID.NS", 315.0, "ENERGY", "EQ", 1, 0.05, 14_800_000, 0.64, 0.36, 0.23, False),
+    CoreInstrument("SBILIFE", "NSE", "SBI Life Insurance", "SBILIFE.NS", 1560.0, "BANKING", "EQ", 1, 0.05, 1_350_000, 0.68, 0.39, 0.23, False),
+    CoreInstrument("SHRIRAMFIN", "NSE", "Shriram Finance", "SHRIRAMFIN.NS", 615.0, "BANKING", "EQ", 1, 0.05, 2_700_000, 0.76, 0.41, 0.29, False),
+    CoreInstrument("TATACONSUM", "NSE", "Tata Consumer Products", "TATACONSUM.NS", 1045.0, "CONSUMER", "EQ", 1, 0.05, 1_950_000, 0.59, 0.35, 0.23, False),
+    CoreInstrument("TATAMOTORS", "NSE", "Tata Motors", "TATAMOTORS.NS", 815.0, "AUTO", "EQ", 1, 0.05, 11_400_000, 0.78, 0.36, 0.30, False),
+    CoreInstrument("TECHM", "NSE", "Tech Mahindra", "TECHM.NS", 1685.0, "IT", "EQ", 1, 0.05, 2_100_000, 0.65, 0.47, 0.25, False),
+    CoreInstrument("TRENT", "NSE", "Trent Limited", "TRENT.NS", 6350.0, "CONSUMER", "EQ", 1, 0.05, 1_150_000, 0.69, 0.33, 0.31, False),
+    CoreInstrument("ULTRACEMCO", "NSE", "UltraTech Cement", "ULTRACEMCO.NS", 11420.0, "INFRA", "EQ", 1, 0.05, 390_000, 0.72, 0.35, 0.22, False),
     # --- 5 Indian Benchmark Indices (NSE_INDEX + BSE_INDEX) ---
     CoreInstrument("NIFTY", "NSE_INDEX", "NIFTY 50", "^NSEI", 25800.0, "INDEX_IN", "INDEX", 1, 0.05, 0, 0.96, 0.05, 0.14, True),
     CoreInstrument("BANKNIFTY", "NSE_INDEX", "NIFTY BANK", "^NSEBANK", 64600.0, "BANKING", "INDEX", 1, 0.05, 0, 0.90, 0.36, 0.18, True),
