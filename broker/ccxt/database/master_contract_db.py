@@ -6,9 +6,16 @@ import os
 import sys
 from typing import Any
 
+from sqlalchemy.orm import scoped_session, sessionmaker
+
+from database.engine_factory import create_db_engine
 from utils.logging import get_logger
 
 logger = get_logger(__name__)
+
+DATABASE_URL = os.getenv("DATABASE_URL") or "sqlite:///:memory:"
+engine = create_db_engine(DATABASE_URL)
+db_session = scoped_session(sessionmaker(autocommit=False, autoflush=False, bind=engine))
 
 _DEFAULT_CCXT_MARKETS: list[dict[str, Any]] = [
     {"symbol": "BTC/USDT", "name": "Bitcoin / Tether Spot", "exchange": "CRYPTO", "brsymbol": "BTC/USDT", "token": "CCXT_BTCUSDT", "lotsize": 1, "tick_size": 0.01, "instrumenttype": "CRYPTO"},

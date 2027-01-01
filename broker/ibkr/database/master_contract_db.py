@@ -6,10 +6,17 @@ import os
 import sys
 from typing import Any
 
+from sqlalchemy.orm import scoped_session, sessionmaker
+
 from broker.ibkr.api.oauth_web_api import IBKROAuthWebClient
+from database.engine_factory import create_db_engine
 from utils.logging import get_logger
 
 logger = get_logger(__name__)
+
+DATABASE_URL = os.getenv("DATABASE_URL") or "sqlite:///:memory:"
+engine = create_db_engine(DATABASE_URL)
+db_session = scoped_session(sessionmaker(autocommit=False, autoflush=False, bind=engine))
 
 # Liquid baseline IBKR contracts with canonical IBKR conids for offline/sandbox hydration
 _DEFAULT_IBKR_CONTRACTS: list[dict[str, Any]] = [
